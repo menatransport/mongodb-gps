@@ -9,6 +9,7 @@
 | `drivinglog_hino` | HINO CONNECT (onelink-iot.com) | `fleet/report/driving` | รถ 1 คัน ต่อ 1 วัน |
 | `drivinglog_thaitracking` | THAI TRACKING (tttwli.com) | รายงานสรุปกิจกรรมประจำวัน (scrape ผ่าน headless browser — ไม่มี REST API) | รถ 1 คัน ต่อ 1 วัน |
 | `drivinglog_dtc` | DTC (gps.dtc.co.th) | `getSummaryTripReport` | รถ 1 คัน ต่อ 1 วัน |
+| `etl_log` | *(internal)* | ทุกครั้งที่ ingest 1 วัน | ผลการรัน 1 รอบของ 1 source — `success`/`error` ([รายละเอียด](#etl_log--log-ผลการ-ingest-รายวัน)) |
 
 ⏰ **Schedule: ทุกวัน ~09:00 น. (Asia/Bangkok) ผ่าน GitHub Actions — แยก workflow ต่อ source**
 (SONGDEE 09:00, HINO 09:05, THAI TRACKING 09:10, DTC 09:15 — เยื้องกันไม่ให้ชิงจอง runner
@@ -91,6 +92,8 @@ uvicorn app.main:app --reload --port 8000
 | POST | `/ingest/dtc?date=YYYY-MM-DD` | DTC — ดึง 1 วัน (ไม่ใส่ = เมื่อวาน) |
 | POST | `/ingest/dtc/range?start=&end=` | DTC — backfill ช่วงวันที่ (chunk เองตาม rate limit) |
 | GET | `/dtc/drivinglog?month=&date_from=&date_to=&vehicle_no=&branch=&fleet=&plant=&brand=&limit=&skip=` | อ่านข้อมูล driving log ของ DTC |
+| GET | `/etl/log?source=&status=&month=&date_from=&date_to=&limit=&skip=` | ประวัติผลการ ingest รายวัน (success/error) ทุก attempt ของทุก source |
+| GET | `/etl/log/summary?days=14` | สถานะ**ล่าสุด**ของแต่ละ (source, วัน) ใน N วันล่าสุด — ไว้ทำ dashboard/alert |
 
 - `month=2026-08` — ทางลัดดึงทั้งเดือน (ใช้ `etl_months` + index `idx_month_vehicle`)
 - `branch` / `fleet` / `plant` / `brand` — กรองด้วยข้อมูลรถจาก `vehicle_master`
@@ -393,6 +396,44 @@ db.distance_songdee.aggregate([
 ```
 
 การเขียนใช้ `upsert` ทั้งหมด → รันซ้ำได้ปลอดภัย และ backfill ทับของเดิมได้
+
+---
+
+## `etl_log` — log ผลการ ingest รายวัน
+
+ทุกครั้งที่ ingest 1 วันของ 1 source (`ingest_day` / `ingest_hino_day` / `ingest_thaitracking_day` /
+`ingest_dtc_day` และ backfill ที่เรียกผ่านฟังก์ชันเหล่านี้ใน `app/services/ingest.py`) จะบันทึกผล
+ลง collection `etl_log` เสมอ — **append-only** (insert ทุกครั้ง ไม่ upsert) เพื่อให้เห็นประวัติ
+ทุกรอบที่รัน รวมถึงรอบที่ error ก่อนจะสำเร็จทีหลัง (ต่างจาก collection ข้อมูล GPS ด้านบนที่ upsert
+ทับ — `etl_log` เป็น log จริงๆ ไม่ใช่ state ปัจจุบัน)
+
+| ฟิลด์ | ชนิด | ความหมาย |
+|---|---|---|
+| `source` | string | `songdee` \| `hino` \| `thaitracking` \| `dtc` |
+| `date_key` | string | วันที่ที่ ingest เช่น `"2026-08-23"` |
+| `etl_months` | string | `"2026-08"` — ไว้ query/สรุปรายเดือน |
+| `status` | string | `success` \| `error` |
+| `started_at` / `finished_at` | datetime | เวลาเริ่ม/จบของรอบนั้น (UTC) |
+| `duration_seconds` | number | เวลาที่ใช้ทั้งรอบ |
+| `result` | object \| null | ผลลัพธ์เต็ม (`fetched`/`written`/`plates_without_master` ฯลฯ) — มีเฉพาะตอน `status = success` |
+| `error_type` | string \| null | ชื่อ exception class — มีเฉพาะตอน `status = error` |
+| `error_message` | string \| null | ข้อความ error — มีเฉพาะตอน `status = error` |
+
+การเขียน log เองไม่มีทาง fail แล้วทำ ingest ที่สำเร็จ/ล้มเหลวอยู่แล้วพังซ้ำ (ครอบด้วย try/except
+แยกต่างหาก) — และ `--dry-run` **ไม่เขียน** `etl_log` เพราะไม่ได้เขียน MongoDB จริง
+
+ตัวอย่าง query:
+
+```js
+// ดูว่า source ไหน error บ้างในเดือนนี้
+db.etl_log.find({ etl_months: "2026-08", status: "error" })
+
+// สถานะล่าสุดของแต่ละวันของ source เดียว (เทียบเท่า /etl/log/summary)
+db.etl_log.find({ source: "dtc" }).sort({ finished_at: -1 }).limit(10)
+```
+
+หรือผ่าน API: `GET /etl/log?status=error` (ดูทุก attempt) / `GET /etl/log/summary?days=14`
+(ดูเฉพาะผลล่าสุดของแต่ละวัน — เหมาะทำ dashboard/แจ้งเตือน)
 
 ---
 

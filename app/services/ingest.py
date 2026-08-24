@@ -18,6 +18,7 @@ from app.mongodb import (
     drivinglog_hino_collection,
     drivinglog_thaitracking_collection,
     ensure_indexes,
+    etl_log_collection,
     violation_collection,
 )
 from app.services.dtc import DtcClient, map_summary_trip as map_dtc_log
@@ -25,9 +26,42 @@ from app.services.hino import HinoClient, map_driving_log
 from app.services.songdee import SongdeeClient, map_distance, map_violation
 from app.services.thaitracking import ThaiTrackingClient, map_drivinglog as map_thaitracking_log
 from app.services.vehicle_master import VehicleMasterLookup
-from app.utils.dates import date_key, now_utc, parse_date
+from app.utils.dates import date_key, month_key, now_utc, parse_date
 
 log = logging.getLogger(__name__)
+
+
+def _log_etl_run(
+    source: str,
+    day: date,
+    status: str,
+    started_at,
+    result: dict | None = None,
+    error: Exception | None = None,
+) -> None:
+    """บันทึกผลการ ingest 1 วันของ 1 source ลง ``etl_log`` — append-only (insert ทุกครั้ง
+    ไม่ upsert) เพื่อให้เห็นประวัติการรันทุกรอบ รวมถึงรอบที่ error ก่อนจะสำเร็จในภายหลัง
+
+    การเขียน log เองต้องไม่ทำให้ ingest ที่ทำสำเร็จ/ล้มเหลวอยู่แล้วพังซ้ำ — ถ้า insert ไม่ผ่าน
+    (เช่น Mongo สะดุดชั่วคราว) แค่ log ข้อผิดพลาดไว้ ไม่ raise ทับของเดิม
+    """
+    finished_at = now_utc()
+    document = {
+        "source": source,
+        "date_key": date_key(day),
+        "etl_months": month_key(day),
+        "status": status,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_seconds": round((finished_at - started_at).total_seconds(), 3),
+        "result": result,
+        "error_type": type(error).__name__ if error else None,
+        "error_message": str(error) if error else None,
+    }
+    try:
+        etl_log_collection().insert_one(document)
+    except Exception:
+        log.exception("Failed to write etl_log for source=%s date=%s", source, date_key(day))
 
 
 @dataclass
@@ -119,6 +153,7 @@ def ingest_day(
 ) -> IngestResult:
     """Fetch and store one calendar day. ``None`` means yesterday (Asia/Bangkok)."""
     target = parse_date(day)
+    started_at = now_utc()
     api = client or SongdeeClient()
     # โหลด vehicle_master ครั้งเดียวแล้วใช้ซ้ำ (backfill หลายวันจะส่งตัวเดิมเข้ามา)
     lookup = master or VehicleMasterLookup()
@@ -126,16 +161,22 @@ def ingest_day(
     ensure_indexes()
     log.info("Ingesting SONGDEE GPS for %s", date_key(target))
 
-    violations = [map_violation(row, target, lookup) for row in api.get_violations(target)]
-    distances = [map_distance(row, target, lookup) for row in api.get_distances(target)]
+    try:
+        violations = [map_violation(row, target, lookup) for row in api.get_violations(target)]
+        distances = [map_distance(row, target, lookup) for row in api.get_distances(target)]
 
-    result = IngestResult(
-        date=date_key(target),
-        violation=_upsert(violation_collection(), violations),
-        distance=_upsert(distance_collection(), distances),
-        vehicles_in_master=len(lookup),
-        plates_without_master=sorted(lookup.unmatched_plates),
-    )
+        result = IngestResult(
+            date=date_key(target),
+            violation=_upsert(violation_collection(), violations),
+            distance=_upsert(distance_collection(), distances),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("songdee", target, "error", started_at, error=exc)
+        raise
+    _log_etl_run("songdee", target, "success", started_at, result=result.as_dict())
+
     log.info(
         "Done %s — violation %s/%s, distance %s/%s, ไม่มีใน master %s คัน",
         result.date,
@@ -172,6 +213,7 @@ def ingest_hino_day(
     (ไม่ cache ข้ามวัน) เผื่อมีรถเพิ่ม/ลดระหว่างรอบ backfill หลายวัน
     """
     target = parse_date(day)
+    started_at = now_utc()
     api = client or HinoClient()
     # โหลด vehicle_master ครั้งเดียวแล้วใช้ซ้ำ (backfill หลายวันจะส่งตัวเดิมเข้ามา)
     lookup = master or VehicleMasterLookup()
@@ -179,17 +221,23 @@ def ingest_hino_day(
     ensure_indexes()
     log.info("Ingesting HINO CONNECT driving log for %s", date_key(target))
 
-    vehicles = api.list_vehicles()
-    vid_list = [v["id"] for v in vehicles if v.get("id") is not None]
-    rows = api.get_driving_report(target, vid_list) if vid_list else []
-    documents = [map_driving_log(row, target, lookup) for row in rows]
+    try:
+        vehicles = api.list_vehicles()
+        vid_list = [v["id"] for v in vehicles if v.get("id") is not None]
+        rows = api.get_driving_report(target, vid_list) if vid_list else []
+        documents = [map_driving_log(row, target, lookup) for row in rows]
 
-    result = HinoIngestResult(
-        date=date_key(target),
-        drivinglog=_upsert(drivinglog_hino_collection(), documents),
-        vehicles_in_master=len(lookup),
-        plates_without_master=sorted(lookup.unmatched_plates),
-    )
+        result = HinoIngestResult(
+            date=date_key(target),
+            drivinglog=_upsert(drivinglog_hino_collection(), documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("hino", target, "error", started_at, error=exc)
+        raise
+    _log_etl_run("hino", target, "success", started_at, result=result.as_dict())
+
     log.info(
         "Done %s — drivinglog_hino %s/%s, ไม่มีใน master %s คัน",
         result.date,
@@ -262,25 +310,32 @@ def ingest_thaitracking_day(
     across several days instead.
     """
     target = parse_date(day)
+    started_at = now_utc()
     lookup = master or VehicleMasterLookup()
 
     ensure_indexes()
     log.info("Ingesting THAI TRACKING driving log for %s", date_key(target))
 
-    if client is not None:
-        rows = client.get_daily_report(target)
-    else:
-        with ThaiTrackingClient() as api:
-            rows = api.get_daily_report(target)
+    try:
+        if client is not None:
+            rows = client.get_daily_report(target)
+        else:
+            with ThaiTrackingClient() as api:
+                rows = api.get_daily_report(target)
 
-    documents = [map_thaitracking_log(row, target, lookup) for row in rows]
+        documents = [map_thaitracking_log(row, target, lookup) for row in rows]
 
-    result = ThaiTrackingIngestResult(
-        date=date_key(target),
-        drivinglog=_upsert(drivinglog_thaitracking_collection(), documents),
-        vehicles_in_master=len(lookup),
-        plates_without_master=sorted(lookup.unmatched_plates),
-    )
+        result = ThaiTrackingIngestResult(
+            date=date_key(target),
+            drivinglog=_upsert(drivinglog_thaitracking_collection(), documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("thaitracking", target, "error", started_at, error=exc)
+        raise
+    _log_etl_run("thaitracking", target, "success", started_at, result=result.as_dict())
+
     log.info(
         "Done %s — drivinglog_thaitracking %s/%s, ไม่มีใน master %s คัน",
         result.date,
@@ -352,6 +407,7 @@ def ingest_dtc_day(
     เผื่อมีรถเพิ่ม/ลดระหว่างรอบ backfill หลายวัน — เหมือน vid_list ของ HinoClient.
     """
     target = parse_date(day)
+    started_at = now_utc()
     api = client or DtcClient()
     # โหลด vehicle_master ครั้งเดียวแล้วใช้ซ้ำ (backfill หลายวันจะส่งตัวเดิมเข้ามา)
     lookup = master or VehicleMasterLookup()
@@ -359,19 +415,25 @@ def ingest_dtc_day(
     ensure_indexes()
     log.info("Ingesting DTC driving log for %s", date_key(target))
 
-    plate_by_gps_id = api.get_plate_lookup()
+    try:
+        plate_by_gps_id = api.get_plate_lookup()
 
-    rows = api.get_daily_report(target)
-    for row in rows:
-        row["license_plate"] = plate_by_gps_id.get(row.get("gps_id"))
-    documents = [map_dtc_log(row, target, lookup) for row in rows]
+        rows = api.get_daily_report(target)
+        for row in rows:
+            row["license_plate"] = plate_by_gps_id.get(row.get("gps_id"))
+        documents = [map_dtc_log(row, target, lookup) for row in rows]
 
-    result = DtcIngestResult(
-        date=date_key(target),
-        drivinglog=_upsert(drivinglog_dtc_collection(), documents),
-        vehicles_in_master=len(lookup),
-        plates_without_master=sorted(lookup.unmatched_plates),
-    )
+        result = DtcIngestResult(
+            date=date_key(target),
+            drivinglog=_upsert(drivinglog_dtc_collection(), documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("dtc", target, "error", started_at, error=exc)
+        raise
+    _log_etl_run("dtc", target, "success", started_at, result=result.as_dict())
+
     log.info(
         "Done %s — drivinglog_dtc %s/%s, ไม่มีใน master %s คัน",
         result.date,
@@ -405,38 +467,50 @@ def ingest_dtc_range(
 
     api = DtcClient()
     lookup = VehicleMasterLookup()
-    plate_by_gps_id = api.get_plate_lookup()
     ensure_indexes()
 
     by_day: dict[str, list[dict]] = {}
-    chunk_start = first
-    while chunk_start <= last:
-        chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), last)
-        log.info("Fetching DTC driving log %s..%s", date_key(chunk_start), date_key(chunk_end))
-        for row in api.get_range_report(chunk_start, chunk_end):
-            report_date = row.get("report_date")
-            if not report_date:
-                continue
-            row["license_plate"] = plate_by_gps_id.get(row.get("gps_id"))
-            by_day.setdefault(report_date, []).append(row)
+    try:
+        plate_by_gps_id = api.get_plate_lookup()
 
-        chunk_start = chunk_end + timedelta(days=1)
-        if chunk_start <= last:
-            time.sleep(20)  # stay well under DTC's documented 3 requests/minute cap
+        chunk_start = first
+        while chunk_start <= last:
+            chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), last)
+            log.info("Fetching DTC driving log %s..%s", date_key(chunk_start), date_key(chunk_end))
+            for row in api.get_range_report(chunk_start, chunk_end):
+                report_date = row.get("report_date")
+                if not report_date:
+                    continue
+                row["license_plate"] = plate_by_gps_id.get(row.get("gps_id"))
+                by_day.setdefault(report_date, []).append(row)
+
+            chunk_start = chunk_end + timedelta(days=1)
+            if chunk_start <= last:
+                time.sleep(20)  # stay well under DTC's documented 3 requests/minute cap
+    except Exception as exc:
+        # ไม่รู้ว่าวันไหนใน range จะมี/ไม่มีข้อมูลจริง เพราะ fetch ยังไม่เสร็จ —
+        # log ว่า error ไว้ทุกวันที่ขอมา เพื่อให้เห็นใน etl_log ว่า backfill ช่วงนี้ล้มเหลวทั้งก้อน
+        fetch_failed_at = now_utc()
+        day_iter = first
+        while day_iter <= last:
+            _log_etl_run("dtc", day_iter, "error", fetch_failed_at, error=exc)
+            day_iter += timedelta(days=1)
+        raise
 
     results = []
     current = first
     while current <= last:
         key = date_key(current)
+        day_started_at = now_utc()
         documents = [map_dtc_log(row, current, lookup) for row in by_day.get(key, [])]
-        results.append(
-            DtcIngestResult(
-                date=key,
-                drivinglog=_upsert(drivinglog_dtc_collection(), documents),
-                vehicles_in_master=len(lookup),
-                plates_without_master=sorted(lookup.unmatched_plates),
-            )
+        result = DtcIngestResult(
+            date=key,
+            drivinglog=_upsert(drivinglog_dtc_collection(), documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
         )
+        _log_etl_run("dtc", current, "success", day_started_at, result=result.as_dict())
+        results.append(result)
         current += timedelta(days=1)
 
     log.info(

@@ -16,6 +16,7 @@ from app.mongodb import (
     drivinglog_hino_collection,
     drivinglog_thaitracking_collection,
     ensure_indexes,
+    etl_log_collection,
     ping,
     violation_collection,
 )
@@ -339,3 +340,76 @@ def ingest_status() -> dict:
             "latest_date": latest["date_key"] if latest else None,
         }
     return out
+
+
+@app.get("/etl/log", summary="ประวัติผลการ ingest รายวัน (success/error) ของทุก source")
+def list_etl_log(
+    source: str | None = Query(None, description="songdee | hino | thaitracking | dtc"),
+    status: str | None = Query(None, description="success หรือ error"),
+    month: str | None = Query(None, description="เดือนเดียว รูปแบบ YYYY-MM เช่น 2026-08"),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    limit: int = Query(200, ge=1, le=2000),
+    skip: int = Query(0, ge=0),
+) -> dict:
+    criteria: dict = {}
+    if source:
+        criteria["source"] = source
+    if status:
+        criteria["status"] = status
+    if month:
+        criteria["etl_months"] = month
+    if date_from or date_to:
+        window: dict = {}
+        if date_from:
+            window["$gte"] = date_key(parse_date(date_from))
+        if date_to:
+            window["$lte"] = date_key(parse_date(date_to))
+        criteria["date_key"] = window
+
+    collection = etl_log_collection()
+    cursor = (
+        collection.find(criteria, {"_id": 0})
+        .sort([("finished_at", -1)])
+        .skip(skip)
+        .limit(limit)
+    )
+    return {"count": collection.count_documents(criteria), "items": list(cursor)}
+
+
+@app.get("/etl/log/summary", summary="สรุปสถานะล่าสุดของแต่ละ source ต่อวัน (ไว้ทำ dashboard/alert)")
+def etl_log_summary(
+    days: int = Query(14, ge=1, le=90, description="ย้อนหลังกี่วัน"),
+) -> dict:
+    """สถานะของการรันล่าสุด (ไม่ใช่ทุก attempt) ต่อ (source, date_key) ในช่วง N วันล่าสุด —
+    ถ้าวันไหน retry แล้วสำเร็จทีหลัง จะเห็นแค่ผลลัพธ์ล่าสุดของวันนั้น ไม่ใช่ประวัติทั้งหมด
+    (ดูประวัติทุก attempt ได้ที่ ``/etl/log``)
+    """
+    from datetime import timedelta
+
+    since = date_key(yesterday_local() - timedelta(days=days - 1))
+    collection = etl_log_collection()
+    pipeline = [
+        {"$match": {"date_key": {"$gte": since}}},
+        {"$sort": {"finished_at": 1}},
+        {
+            "$group": {
+                "_id": {"source": "$source", "date_key": "$date_key"},
+                "status": {"$last": "$status"},
+                "finished_at": {"$last": "$finished_at"},
+                "error_message": {"$last": "$error_message"},
+            }
+        },
+        {
+            "$project": {
+                "_id": 0,
+                "source": "$_id.source",
+                "date_key": "$_id.date_key",
+                "status": 1,
+                "finished_at": 1,
+                "error_message": 1,
+            }
+        },
+        {"$sort": {"date_key": -1, "source": 1}},
+    ]
+    return {"since": since, "items": list(collection.aggregate(pipeline))}

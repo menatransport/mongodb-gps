@@ -49,6 +49,10 @@ def drivinglog_dtc_collection() -> Collection:
     return get_db()[settings.COLLECTION_DRIVINGLOG_DTC]
 
 
+def etl_log_collection() -> Collection:
+    return get_db()[settings.COLLECTION_ETL_LOG]
+
+
 def ensure_indexes() -> None:
     """Create the indexes the ingest and query paths rely on.
 
@@ -83,6 +87,21 @@ def ensure_indexes() -> None:
         collection.create_index(
             [("etl_months", ASCENDING), ("fleet", ASCENDING)], name="idx_month_fleet"
         )
+
+    # etl_log เป็น append-only log (ไม่ upsert เหมือน collection ข้อมูล GPS ด้านบน) —
+    # insert ทุกครั้งที่รัน ingest 1 วัน จึงไม่มี unique index บน date_key
+    etl_log = etl_log_collection()
+    etl_log.create_index(
+        [("source", ASCENDING), ("date_key", ASCENDING)], name="idx_source_date"
+    )
+    etl_log.create_index(
+        [("source", ASCENDING), ("status", ASCENDING)], name="idx_source_status"
+    )
+    etl_log.create_index(
+        [("etl_months", ASCENDING), ("source", ASCENDING)], name="idx_month_source"
+    )
+    etl_log.create_index([("finished_at", ASCENDING)], name="idx_finished_at")
+
     log.info("MongoDB indexes ensured on db=%s", settings.MONGO_DB)
 
 

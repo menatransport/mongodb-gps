@@ -24,6 +24,8 @@ class Settings:
     COLLECTION_DRIVINGLOG_DTC: str = os.getenv(
         "COLLECTION_DRIVINGLOG_DTC", "drivinglog_dtc"
     )
+    # log ผลการ ingest รายวันของทุก source (success/error) — append-only, ดู app/services/ingest.py
+    COLLECTION_ETL_LOG: str = os.getenv("COLLECTION_ETL_LOG", "etl_log")
 
     # --- SONGDEE GPS API ---
     SONGDEE_BASE_URL: str = os.getenv(

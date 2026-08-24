@@ -1,0 +1,80 @@
+name: GPS Daily Ingest — THAI TRACKING
+
+# ดึง "รายงานสรุปกิจกรรมประจำวัน" ของ "เมื่อวาน" จาก tttwli.com เข้า MongoDB (db = gps)
+# ทุกวัน 09:10 น. ไทย
+#
+# ⚠️ tttwli.com ไม่มี REST API — รายงานคำนวณฝั่ง browser จาก raw GPS ping ผ่าน socket.io
+#    (ดู app/services/thaitracking.py) จึงขับหน้าเว็บจริงด้วย headless Chromium (Playwright)
+#    ต้องมีขั้นตอนติดตั้ง browser เพิ่มจาก workflow อื่นๆ
+#
+# ⚠️ GitHub Actions ใช้ UTC เสมอ ตั้ง TZ ใน runner ไม่มีผลกับ cron
+#    09:10 Asia/Bangkok = 02:10 UTC  ->  '10 2 * * *'
+#    เยื้องจาก SONGDEE/HINO กันสี่ workflow ยิง MongoDB/checkout พร้อมกันเป๊ะ — ไม่กระทบ
+#    "09:00" ตามที่ตกลง เพราะ cron ของ GitHub เองก็อาจหน่วง 5-30 นาทีอยู่แล้ว
+#    ตัว job เองอ่านวันที่จาก Asia/Bangkok (ดู app/utils/dates.py) จึงได้ "เมื่อวาน" ถูกต้อง
+
+on:
+  schedule:
+    - cron: "10 2 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "ดึงวันเดียว YYYY-MM-DD (เว้นว่าง = เมื่อวาน)"
+        required: false
+        type: string
+      start:
+        description: "Backfill: วันเริ่ม YYYY-MM-DD (ต้องใส่คู่กับ end)"
+        required: false
+        type: string
+      end:
+        description: "Backfill: วันสิ้นสุด YYYY-MM-DD"
+        required: false
+        type: string
+
+concurrency:
+  group: gps-daily-ingest-thaitracking
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    # เผื่อเวลาให้ headless browser ดึงทีละคันแบบ sequential (ดู reports.loadData ใน
+    # app/services/thaitracking.py) — ยาวกว่า workflow อื่นเพราะไม่มี REST API ให้เรียกตรงๆ
+    timeout-minutes: 60
+
+    env:
+      MONGO_URI: ${{ secrets.MONGO_URI }}
+      THAITRACKING_USERNAME: ${{ secrets.THAITRACKING_USERNAME }}
+      THAITRACKING_PASSWORD: ${{ secrets.THAITRACKING_PASSWORD }}
+      MONGO_DB: gps
+      TIMEZONE: Asia/Bangkok
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # ติดตั้ง Chromium + system libs ที่ Playwright ต้องใช้บน runner (ubuntu-latest ไม่มีมาให้)
+      - name: Install Playwright browser
+        run: python -m playwright install --with-deps chromium
+
+      # ตรวจ secrets / MongoDB / login เข้า THAI TRACKING (เปิด browser จริง) ก่อน
+      - name: Preflight check
+        run: python -m jobs.preflight --source thaitracking
+
+      - name: Run ingest
+        run: |
+          if [ -n "${{ inputs.start }}" ] || [ -n "${{ inputs.end }}" ]; then
+            python -m jobs.daily_thaitracking --start "${{ inputs.start }}" --end "${{ inputs.end }}"
+          elif [ -n "${{ inputs.date }}" ]; then
+            python -m jobs.daily_thaitracking --date "${{ inputs.date }}"
+          else
+            python -m jobs.daily_thaitracking
+          fi

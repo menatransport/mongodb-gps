@@ -1,0 +1,75 @@
+name: GPS Daily Ingest — DTC
+
+# ดึง "รายงานสรุปข้อมูลการเดินทาง" ของ "เมื่อวาน" จาก gps.dtc.co.th เข้า MongoDB (db = gps)
+# ทุกวัน 09:15 น. ไทย
+#
+# ⚠️ DTC จำกัด 3 requests/นาที/IP (HTTP 429) และอาจล็อกบัญชีถ้าเกินโควตา (HTTP 423) — ingest
+#    รายวันปกติ (ingest_dtc_day) ยิงแค่ 2 คำขอ/รอบ (getVehicleMaster + getSummaryTripReport
+#    ช่วงเดียว) จึงไม่ชนลิมิต ต่างจากการ backfill ย้อนหลังหลายเดือนที่ควรรันมือแบบ chunk
+#    (ดู app/services/ingest.ingest_dtc_range)
+#
+# ⚠️ GitHub Actions ใช้ UTC เสมอ ตั้ง TZ ใน runner ไม่มีผลกับ cron
+#    09:15 Asia/Bangkok = 02:15 UTC  ->  '15 2 * * *'
+#    เยื้องจาก SONGDEE/HINO/THAI TRACKING กันสี่ workflow ยิง MongoDB/checkout พร้อมกันเป๊ะ —
+#    ไม่กระทบ "09:00" ตามที่ตกลง เพราะ cron ของ GitHub เองก็อาจหน่วง 5-30 นาทีอยู่แล้ว
+#    ตัว job เองอ่านวันที่จาก Asia/Bangkok (ดู app/utils/dates.py) จึงได้ "เมื่อวาน" ถูกต้อง
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "ดึงวันเดียว YYYY-MM-DD (เว้นว่าง = เมื่อวาน)"
+        required: false
+        type: string
+      start:
+        description: "Backfill: วันเริ่ม YYYY-MM-DD (ต้องใส่คู่กับ end) — ยิงเป็น chunk ตาม rate limit"
+        required: false
+        type: string
+      end:
+        description: "Backfill: วันสิ้นสุด YYYY-MM-DD"
+        required: false
+        type: string
+
+concurrency:
+  group: gps-daily-ingest-dtc
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    # backfill ยาวๆ ต้อง sleep ระหว่าง chunk เพื่อกัน DTC rate limit (ดู ingest_dtc_range)
+    timeout-minutes: 60
+
+    env:
+      MONGO_URI: ${{ secrets.MONGO_URI }}
+      DTC_API_TOKEN_KEY: ${{ secrets.DTC_API_TOKEN_KEY }}
+      MONGO_DB: gps
+      TIMEZONE: Asia/Bangkok
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # ตรวจ secrets / MongoDB / DTC token ก่อน เพื่อให้รู้สาเหตุทันทีเวลาพัง
+      - name: Preflight check
+        run: python -m jobs.preflight --source dtc
+
+      - name: Run ingest
+        run: |
+          if [ -n "${{ inputs.start }}" ] || [ -n "${{ inputs.end }}" ]; then
+            python -m jobs.daily_dtc --start "${{ inputs.start }}" --end "${{ inputs.end }}"
+          elif [ -n "${{ inputs.date }}" ]; then
+            python -m jobs.daily_dtc --date "${{ inputs.date }}"
+          else
+            python -m jobs.daily_dtc
+          fi

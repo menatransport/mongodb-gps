@@ -10,9 +10,29 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.mongodb import distance_collection, ensure_indexes, ping, violation_collection
-from app.services.ingest import ingest_day, ingest_range
+from app.mongodb import (
+    distance_collection,
+    drivinglog_dtc_collection,
+    drivinglog_hino_collection,
+    drivinglog_thaitracking_collection,
+    ensure_indexes,
+    ping,
+    violation_collection,
+)
+from app.services.dtc import DtcError
+from app.services.hino import HinoError
+from app.services.ingest import (
+    ingest_day,
+    ingest_dtc_day,
+    ingest_dtc_range,
+    ingest_hino_day,
+    ingest_hino_range,
+    ingest_range,
+    ingest_thaitracking_day,
+    ingest_thaitracking_range,
+)
 from app.services.songdee import SongdeeError
+from app.services.thaitracking import ThaiTrackingError
 from app.utils.dates import date_key, parse_date, yesterday_local
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -20,7 +40,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 app = FastAPI(
     title="GPS Tracking API",
     version="1.0.0",
-    description="SONGDEE GPS → MongoDB (db: gps)",
+    description="SONGDEE GPS + HINO CONNECT → MongoDB (db: gps)",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -54,7 +74,13 @@ def health() -> dict:
         "status": "ok",
         "mongo": "ok",
         "db": settings.MONGO_DB,
-        "collections": [settings.COLLECTION_VIOLATION, settings.COLLECTION_DISTANCE],
+        "collections": [
+            settings.COLLECTION_VIOLATION,
+            settings.COLLECTION_DISTANCE,
+            settings.COLLECTION_DRIVINGLOG_HINO,
+            settings.COLLECTION_DRIVINGLOG_THAITRACKING,
+            settings.COLLECTION_DRIVINGLOG_DTC,
+        ],
     }
 
 
@@ -78,6 +104,84 @@ def run_backfill(
     try:
         results = ingest_range(start, end)
     except SongdeeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"days": len(results), "results": [r.as_dict() for r in results]}
+
+
+@app.post("/ingest/hino", summary="Fetch one day from HINO CONNECT and upsert into MongoDB")
+def run_hino_ingest(
+    date: str | None = Query(None, description="YYYY-MM-DD — defaults to yesterday"),
+) -> dict:
+    try:
+        return ingest_hino_day(date).as_dict()
+    except HinoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/ingest/hino/range", summary="Backfill an inclusive date range from HINO CONNECT")
+def run_hino_backfill(
+    start: str = Query(..., description="YYYY-MM-DD"),
+    end: str = Query(..., description="YYYY-MM-DD"),
+) -> dict:
+    try:
+        results = ingest_hino_range(start, end)
+    except HinoError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"days": len(results), "results": [r.as_dict() for r in results]}
+
+
+@app.post("/ingest/thaitracking", summary="Fetch one day from THAI TRACKING and upsert into MongoDB")
+def run_thaitracking_ingest(
+    date: str | None = Query(None, description="YYYY-MM-DD — defaults to yesterday"),
+) -> dict:
+    try:
+        return ingest_thaitracking_day(date).as_dict()
+    except ThaiTrackingError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/ingest/thaitracking/range", summary="Backfill an inclusive date range from THAI TRACKING")
+def run_thaitracking_backfill(
+    start: str = Query(..., description="YYYY-MM-DD"),
+    end: str = Query(..., description="YYYY-MM-DD"),
+) -> dict:
+    try:
+        results = ingest_thaitracking_range(start, end)
+    except ThaiTrackingError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"days": len(results), "results": [r.as_dict() for r in results]}
+
+
+@app.post("/ingest/dtc", summary="Fetch one day from DTC (gps.dtc.co.th) and upsert into MongoDB")
+def run_dtc_ingest(
+    date: str | None = Query(None, description="YYYY-MM-DD — defaults to yesterday"),
+) -> dict:
+    try:
+        return ingest_dtc_day(date).as_dict()
+    except DtcError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/ingest/dtc/range", summary="Backfill an inclusive date range from DTC (gps.dtc.co.th)")
+def run_dtc_backfill(
+    start: str = Query(..., description="YYYY-MM-DD"),
+    end: str = Query(..., description="YYYY-MM-DD"),
+) -> dict:
+    try:
+        results = ingest_dtc_range(start, end)
+    except DtcError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -162,12 +266,72 @@ def list_distances(
     )
 
 
-@app.get("/gps/status", summary="Latest ingested day per collection")
+@app.get("/hino/drivinglog")
+def list_drivinglog_hino(
+    month: str | None = Query(None, description="เดือนเดียว รูปแบบ YYYY-MM เช่น 2026-08"),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    vehicle_no: str | None = Query(None, description="Normalised plate, e.g. สบ.72-5712"),
+    branch: str | None = Query(None, description="สาขา เช่น สระบุรี (จาก vehicle_master)"),
+    fleet: str | None = Query(None, description="ฟลีท เช่น Cpac ML (จาก vehicle_master)"),
+    plant: str | None = Query(None, description="โรงงาน (จาก vehicle_master)"),
+    brand: str | None = Query(None, description="ยี่ห้อรถ (จาก vehicle_master)"),
+    limit: int = Query(200, ge=1, le=2000),
+    skip: int = Query(0, ge=0),
+) -> dict:
+    return _query(
+        drivinglog_hino_collection(), date_from, date_to, vehicle_no, limit, skip,
+        month, branch, fleet, plant, brand,
+    )
+
+
+@app.get("/thaitracking/drivinglog")
+def list_drivinglog_thaitracking(
+    month: str | None = Query(None, description="เดือนเดียว รูปแบบ YYYY-MM เช่น 2026-08"),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    vehicle_no: str | None = Query(None, description="Normalised plate, e.g. สบ.71-2035"),
+    branch: str | None = Query(None, description="สาขา เช่น สระบุรี (จาก vehicle_master)"),
+    fleet: str | None = Query(None, description="ฟลีท เช่น Cpac ML (จาก vehicle_master)"),
+    plant: str | None = Query(None, description="โรงงาน (จาก vehicle_master)"),
+    brand: str | None = Query(None, description="ยี่ห้อรถ (จาก vehicle_master)"),
+    limit: int = Query(200, ge=1, le=2000),
+    skip: int = Query(0, ge=0),
+) -> dict:
+    return _query(
+        drivinglog_thaitracking_collection(), date_from, date_to, vehicle_no, limit, skip,
+        month, branch, fleet, plant, brand,
+    )
+
+
+@app.get("/dtc/drivinglog")
+def list_drivinglog_dtc(
+    month: str | None = Query(None, description="เดือนเดียว รูปแบบ YYYY-MM เช่น 2026-08"),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    vehicle_no: str | None = Query(None, description="Normalised plate, e.g. สบ.71-2035"),
+    branch: str | None = Query(None, description="สาขา เช่น สระบุรี (จาก vehicle_master)"),
+    fleet: str | None = Query(None, description="ฟลีท เช่น Cpac ML (จาก vehicle_master)"),
+    plant: str | None = Query(None, description="โรงงาน (จาก vehicle_master)"),
+    brand: str | None = Query(None, description="ยี่ห้อรถ (จาก vehicle_master)"),
+    limit: int = Query(200, ge=1, le=2000),
+    skip: int = Query(0, ge=0),
+) -> dict:
+    return _query(
+        drivinglog_dtc_collection(), date_from, date_to, vehicle_no, limit, skip,
+        month, branch, fleet, plant, brand,
+    )
+
+
+@app.get("/gps/status", summary="Latest ingested day per collection (SONGDEE + HINO + THAI TRACKING + DTC)")
 def ingest_status() -> dict:
     out = {"expected_latest": date_key(yesterday_local())}
     for name, collection in (
         ("violation", violation_collection()),
         ("distance", distance_collection()),
+        ("drivinglog_hino", drivinglog_hino_collection()),
+        ("drivinglog_thaitracking", drivinglog_thaitracking_collection()),
+        ("drivinglog_dtc", drivinglog_dtc_collection()),
     ):
         latest = collection.find_one({}, {"_id": 0, "date_key": 1}, sort=[("date_key", -1)])
         out[name] = {

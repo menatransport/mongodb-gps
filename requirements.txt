@@ -3,3 +3,4 @@ uvicorn[standard]
 pymongo
 requests
 python-dotenv
+playwright

@@ -1,17 +1,16 @@
-name: GPS Daily Ingest
+name: GPS Daily Ingest — HINO CONNECT
 
-# ดึงข้อมูล GPS ของ "เมื่อวาน" จาก SONGDEE เข้า MongoDB (db = gps) ทุกวัน 09:00 น. ไทย
+# ดึงข้อมูล driving log ของ "เมื่อวาน" จาก HINO CONNECT เข้า MongoDB (db = gps) ทุกวัน 09:05 น. ไทย
 #
 # ⚠️ GitHub Actions ใช้ UTC เสมอ ตั้ง TZ ใน runner ไม่มีผลกับ cron
-#    09:00 Asia/Bangkok = 02:00 UTC  ->  '0 2 * * *'
+#    09:05 Asia/Bangkok = 02:05 UTC  ->  '5 2 * * *'
+#    เยื้องจาก SONGDEE (02:00 UTC) 5 นาที กันสี่ workflow ยิง MongoDB/checkout พร้อมกันเป๊ะ —
+#    ไม่กระทบ "09:00" ตามที่ตกลง เพราะ cron ของ GitHub เองก็อาจหน่วง 5-30 นาทีอยู่แล้ว
 #    ตัว job เองอ่านวันที่จาก Asia/Bangkok (ดู app/utils/dates.py) จึงได้ "เมื่อวาน" ถูกต้อง
-#
-# หมายเหตุ: cron ของ GitHub อาจหน่วงได้ 5-30 นาทีในช่วงที่ระบบมีงานเยอะ
-#           งานนี้ดึงข้อมูลย้อนหลัง 1 วัน จึงไม่กระทบความถูกต้อง
 
 on:
   schedule:
-    - cron: "0 2 * * *"
+    - cron: "5 2 * * *"
   workflow_dispatch:
     inputs:
       date:
@@ -27,9 +26,8 @@ on:
         required: false
         type: string
 
-# กันไม่ให้รันซ้อนกัน เช่น scheduled run ชนกับ backfill ที่กดเอง
 concurrency:
-  group: gps-daily-ingest
+  group: gps-daily-ingest-hino
   cancel-in-progress: false
 
 jobs:
@@ -39,8 +37,8 @@ jobs:
 
     env:
       MONGO_URI: ${{ secrets.MONGO_URI }}
-      SONGDEE_USERNAME: ${{ secrets.SONGDEE_USERNAME }}
-      SONGDEE_PASSWORD: ${{ secrets.SONGDEE_PASSWORD }}
+      HINO_USERNAME: ${{ secrets.HINO_USERNAME }}
+      HINO_PASSWORD: ${{ secrets.HINO_PASSWORD }}
       MONGO_DB: gps
       TIMEZONE: Asia/Bangkok
       PYTHONIOENCODING: utf-8
@@ -56,16 +54,16 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # ตรวจ secrets / MongoDB / SONGDEE ก่อน เพื่อให้รู้สาเหตุทันทีเวลาพัง
+      # ตรวจ secrets / MongoDB / HINO login ก่อน เพื่อให้รู้สาเหตุทันทีเวลาพัง
       - name: Preflight check
-        run: python -m jobs.preflight
+        run: python -m jobs.preflight --source hino
 
       - name: Run ingest
         run: |
           if [ -n "${{ inputs.start }}" ] || [ -n "${{ inputs.end }}" ]; then
-            python -m jobs.daily_gps --start "${{ inputs.start }}" --end "${{ inputs.end }}"
+            python -m jobs.daily_hino --start "${{ inputs.start }}" --end "${{ inputs.end }}"
           elif [ -n "${{ inputs.date }}" ]; then
-            python -m jobs.daily_gps --date "${{ inputs.date }}"
+            python -m jobs.daily_hino --date "${{ inputs.date }}"
           else
-            python -m jobs.daily_gps
+            python -m jobs.daily_hino
           fi

@@ -37,13 +37,31 @@ def distance_collection() -> Collection:
     return get_db()[settings.COLLECTION_DISTANCE]
 
 
+def drivinglog_hino_collection() -> Collection:
+    return get_db()[settings.COLLECTION_DRIVINGLOG_HINO]
+
+
+def drivinglog_thaitracking_collection() -> Collection:
+    return get_db()[settings.COLLECTION_DRIVINGLOG_THAITRACKING]
+
+
+def drivinglog_dtc_collection() -> Collection:
+    return get_db()[settings.COLLECTION_DRIVINGLOG_DTC]
+
+
 def ensure_indexes() -> None:
     """Create the indexes the ingest and query paths rely on.
 
     ``(date_key, vehicle_no)`` is unique so re-running a day upserts in place
     instead of duplicating rows.
     """
-    for collection in (violation_collection(), distance_collection()):
+    for collection in (
+        violation_collection(),
+        distance_collection(),
+        drivinglog_hino_collection(),
+        drivinglog_thaitracking_collection(),
+        drivinglog_dtc_collection(),
+    ):
         collection.create_index(
             [("date_key", ASCENDING), ("vehicle_no", ASCENDING)],
             unique=True,

@@ -1,0 +1,72 @@
+name: GPS Daily Ingest — SONGDEE
+
+# ดึงข้อมูล GPS ของ "เมื่อวาน" จาก SONGDEE เข้า MongoDB (db = gps) ทุกวัน 09:00 น. ไทย
+#
+# ⚠️ GitHub Actions ใช้ UTC เสมอ ตั้ง TZ ใน runner ไม่มีผลกับ cron
+#    09:00 Asia/Bangkok = 02:00 UTC  ->  '0 2 * * *'
+#    ตัว job เองอ่านวันที่จาก Asia/Bangkok (ดู app/utils/dates.py) จึงได้ "เมื่อวาน" ถูกต้อง
+#
+# หมายเหตุ: cron ของ GitHub อาจหน่วงได้ 5-30 นาทีในช่วงที่ระบบมีงานเยอะ
+#           งานนี้ดึงข้อมูลย้อนหลัง 1 วัน จึงไม่กระทบความถูกต้อง
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "ดึงวันเดียว YYYY-MM-DD (เว้นว่าง = เมื่อวาน)"
+        required: false
+        type: string
+      start:
+        description: "Backfill: วันเริ่ม YYYY-MM-DD (ต้องใส่คู่กับ end)"
+        required: false
+        type: string
+      end:
+        description: "Backfill: วันสิ้นสุด YYYY-MM-DD"
+        required: false
+        type: string
+
+# กันไม่ให้รันซ้อนกัน เช่น scheduled run ชนกับ backfill ที่กดเอง
+# ตั้งชื่อ group แยกตาม source — ไม่ให้ไปบล็อก/ชนกับ workflow ของ hino/thaitracking/dtc
+concurrency:
+  group: gps-daily-ingest-songdee
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      MONGO_URI: ${{ secrets.MONGO_URI }}
+      SONGDEE_USERNAME: ${{ secrets.SONGDEE_USERNAME }}
+      SONGDEE_PASSWORD: ${{ secrets.SONGDEE_PASSWORD }}
+      MONGO_DB: gps
+      TIMEZONE: Asia/Bangkok
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # ตรวจ secrets / MongoDB / SONGDEE ก่อน เพื่อให้รู้สาเหตุทันทีเวลาพัง
+      - name: Preflight check
+        run: python -m jobs.preflight --source songdee
+
+      - name: Run ingest
+        run: |
+          if [ -n "${{ inputs.start }}" ] || [ -n "${{ inputs.end }}" ]; then
+            python -m jobs.daily_gps --start "${{ inputs.start }}" --end "${{ inputs.end }}"
+          elif [ -n "${{ inputs.date }}" ]; then
+            python -m jobs.daily_gps --date "${{ inputs.date }}"
+          else
+            python -m jobs.daily_gps
+          fi

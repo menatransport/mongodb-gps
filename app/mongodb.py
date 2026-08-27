@@ -49,6 +49,22 @@ def drivinglog_dtc_collection() -> Collection:
     return get_db()[settings.COLLECTION_DRIVINGLOG_DTC]
 
 
+def drivinglog_besttech_collection() -> Collection:
+    return get_db()[settings.COLLECTION_DRIVINGLOG_BESTTECH]
+
+
+def do_besttech_collection() -> Collection:
+    return get_db()[settings.COLLECTION_DO_BESTTECH]
+
+
+def drivinglog_nostra_collection() -> Collection:
+    return get_db()[settings.COLLECTION_DRIVINGLOG_NOSTRA]
+
+
+def distance_terminus_collection() -> Collection:
+    return get_db()[settings.COLLECTION_DISTANCE_TERMINUS]
+
+
 def etl_log_collection() -> Collection:
     return get_db()[settings.COLLECTION_ETL_LOG]
 
@@ -65,6 +81,9 @@ def ensure_indexes() -> None:
         drivinglog_hino_collection(),
         drivinglog_thaitracking_collection(),
         drivinglog_dtc_collection(),
+        drivinglog_besttech_collection(),
+        drivinglog_nostra_collection(),
+        distance_terminus_collection(),
     ):
         collection.create_index(
             [("date_key", ASCENDING), ("vehicle_no", ASCENDING)],
@@ -87,6 +106,27 @@ def ensure_indexes() -> None:
         collection.create_index(
             [("etl_months", ASCENDING), ("fleet", ASCENDING)], name="idx_month_fleet"
         )
+
+    # do_besttech คนละโครงสร้างกับ drivinglog_* ด้านบน — 1 เอกสารต่อใบส่งคอนกรีต 1 ใบ (do_no)
+    # อาจมีหลายใบต่อคันต่อวัน จึงใช้ do_no (unique ที่ต้นทางอยู่แล้ว) เป็น upsert key แทน
+    # (date_key, vehicle_no)
+    do_besttech = do_besttech_collection()
+    do_besttech.create_index([("do_no", ASCENDING)], unique=True, name="uniq_do_no")
+    do_besttech.create_index([("date", ASCENDING)], name="idx_date")
+    do_besttech.create_index(
+        [("vehicle_no", ASCENDING), ("date", ASCENDING)], name="idx_vehicle_date"
+    )
+    do_besttech.create_index(
+        [("etl_months", ASCENDING), ("vehicle_no", ASCENDING)], name="idx_month_vehicle"
+    )
+    do_besttech.create_index(
+        [("etl_months", ASCENDING), ("branch", ASCENDING)], name="idx_month_branch"
+    )
+    do_besttech.create_index(
+        [("etl_months", ASCENDING), ("fleet", ASCENDING)], name="idx_month_fleet"
+    )
+    do_besttech.create_index([("plant_code", ASCENDING)], name="idx_plant_code")
+    do_besttech.create_index([("site_code", ASCENDING)], name="idx_site_code")
 
     # etl_log เป็น append-only log (ไม่ upsert เหมือน collection ข้อมูล GPS ด้านบน) —
     # insert ทุกครั้งที่รัน ingest 1 วัน จึงไม่มี unique index บน date_key

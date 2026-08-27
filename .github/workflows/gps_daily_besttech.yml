@@ -1,0 +1,69 @@
+name: GPS Daily Ingest — BESTTECH
+
+# ดึง "รายงานสรุปรอบวิ่ง (concrete_vehicle_daily)" + "ใบส่งคอนกรีต (concrete_do)" ของ "เมื่อวาน"
+# จาก bestgeosystem.com เข้า MongoDB (db = gps) ทุกวัน 09:25 น. ไทย
+#
+# GitHub Actions ใช้ UTC เสมอ ตั้ง TZ ใน runner ไม่มีผลกับ cron
+#   09:25 Asia/Bangkok = 02:25 UTC  ->  '25 2 * * *'
+#   เยื้องจาก SONGDEE(0)/HINO(5)/THAI TRACKING(10)/DTC(15)/TERMINUS(20) กันหกวิ่ง workflow
+#   ยิง MongoDB/checkout พร้อมกันเป๊ะ — ตัว job เองอ่านวันที่จาก Asia/Bangkok
+#   (ดู app/utils/dates.py) จึงได้ "เมื่อวาน" ถูกต้องไม่ว่า cron ของ GitHub จะหน่วงแค่ไหน
+
+on:
+  schedule:
+    - cron: "25 2 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "ดึงวันเดียว YYYY-MM-DD (เว้นว่าง = เมื่อวาน)"
+        required: false
+        type: string
+      start:
+        description: "Backfill: วันเริ่ม YYYY-MM-DD (ต้องใส่คู่กับ end)"
+        required: false
+        type: string
+      end:
+        description: "Backfill: วันสิ้นสุด YYYY-MM-DD"
+        required: false
+        type: string
+
+concurrency:
+  group: gps-daily-ingest-besttech
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      MONGO_URI: ${{ secrets.MONGO_URI }}
+      BESTTECH_API: ${{ secrets.BESTTECH_API }}
+      MONGO_DB: gps
+      TIMEZONE: Asia/Bangkok
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # ตรวจ secrets / MongoDB / BESTTECH token ก่อน เพื่อให้รู้สาเหตุทันทีเวลาพัง
+      - name: Preflight check
+        run: python -m jobs.preflight --source besttech
+
+      - name: Run ingest
+        run: |
+          if [ -n "${{ inputs.start }}" ] || [ -n "${{ inputs.end }}" ]; then
+            python -m jobs.daily_besttech --start "${{ inputs.start }}" --end "${{ inputs.end }}"
+          elif [ -n "${{ inputs.date }}" ]; then
+            python -m jobs.daily_besttech --date "${{ inputs.date }}"
+          else
+            python -m jobs.daily_besttech
+          fi

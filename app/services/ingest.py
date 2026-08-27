@@ -14,16 +14,23 @@ from pymongo.collection import Collection
 
 from app.mongodb import (
     distance_collection,
+    distance_terminus_collection,
+    do_besttech_collection,
+    drivinglog_besttech_collection,
     drivinglog_dtc_collection,
     drivinglog_hino_collection,
+    drivinglog_nostra_collection,
     drivinglog_thaitracking_collection,
     ensure_indexes,
     etl_log_collection,
     violation_collection,
 )
+from app.services.besttech import BesttechClient, map_concrete_do, map_vehicle_daily
 from app.services.dtc import DtcClient, map_summary_trip as map_dtc_log
 from app.services.hino import HinoClient, map_driving_log
+from app.services.nostra import NostraClient, map_daily_distance as map_nostra_distance
 from app.services.songdee import SongdeeClient, map_distance, map_violation
+from app.services.terminus import TerminusClient, map_distance as map_terminus_distance
 from app.services.thaitracking import ThaiTrackingClient, map_drivinglog as map_thaitracking_log
 from app.services.vehicle_master import VehicleMasterLookup
 from app.utils.dates import date_key, month_key, now_utc, parse_date
@@ -122,6 +129,59 @@ def _upsert(collection: Collection, documents: list[dict]) -> CollectionResult:
                 #      ($set จะคงลำดับเดิมของ document เก่าไว้ ทำให้จัดลำดับใหม่ไม่ได้)
                 #   2. ฟิลด์เก่าที่เลิกใช้แล้วหายไปเองโดยไม่ต้อง $unset
                 # ingested_at = เวลาที่บันทึกครั้งแรก — $ifNull คงค่าเดิมไว้เมื่อเป็นการอัปเดต
+                [
+                    {
+                        "$replaceWith": {
+                            "$mergeObjects": [
+                                {"$literal": document},
+                                {"ingested_at": {"$ifNull": ["$ingested_at", stamp]}},
+                            ]
+                        }
+                    }
+                ],
+                upsert=True,
+            )
+        )
+
+    if not operations:
+        return result
+
+    written = collection.bulk_write(operations, ordered=False)
+    result.inserted = written.upserted_count
+    result.updated = written.modified_count
+    result.written = written.upserted_count + written.modified_count
+    return result
+
+
+def _upsert_do(collection: Collection, documents: list[dict]) -> CollectionResult:
+    """เหมือน ``_upsert`` แต่ key ด้วย ``do_no`` แทน (date_key, vehicle_no) — ใบส่งคอนกรีตแต่ละใบ
+    (concrete_do) มีได้หลายใบต่อคันต่อวัน จึงต้อง key ด้วยเลขที่ใบซึ่ง unique อยู่แล้วที่ต้นทาง
+    """
+    result = CollectionResult(collection=collection.name)
+    result.fetched = len(documents)
+
+    operations: list[UpdateOne] = []
+    seen: set[str] = set()
+    stamp = now_utc()
+
+    for document in documents:
+        do_no = document.get("do_no")
+        if not do_no:
+            result.skipped += 1
+            continue
+        if do_no in seen:
+            # Same do_no twice in one payload — last row wins, count once.
+            result.skipped += 1
+        seen.add(do_no)
+
+        # plate_normalized เป็นธงชั่วคราว ไม่เก็บลง DB — ใช้แค่รายงานทะเบียนที่แปลงไม่ได้
+        if not document.pop("plate_normalized", True):
+            result.unrecognized_plates.append(str(document.get("vehicle_no")))
+
+        document["updated_at"] = stamp
+        operations.append(
+            UpdateOne(
+                {"do_no": do_no},
                 [
                     {
                         "$replaceWith": {
@@ -515,6 +575,299 @@ def ingest_dtc_range(
 
     log.info(
         "Done DTC backfill %s..%s — %s day(s), %s row(s) fetched total",
+        date_key(first),
+        date_key(last),
+        len(results),
+        sum(len(v) for v in by_day.values()),
+    )
+    return results
+
+
+@dataclass
+class BesttechIngestResult:
+    date: str
+    drivinglog: CollectionResult
+    do: CollectionResult
+    # จำนวนรถใน master_data.vehicle_master ที่โหลดมาใช้จับคู่
+    vehicles_in_master: int = 0
+    # ทะเบียนที่มีข้อมูล GPS แต่ยังไม่มีใน vehicle_master — branch/brand/fleet/plant จะเป็น null
+    plates_without_master: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def ingest_besttech_day(
+    day: str | date | None = None,
+    client: BesttechClient | None = None,
+    master: VehicleMasterLookup | None = None,
+) -> BesttechIngestResult:
+    """Fetch and store one calendar day of BESTTECH concrete-truck GPS (2 collections).
+
+    ``None`` means yesterday (Asia/Bangkok). ดึง ``concrete_vehicle_daily`` ก่อนเสมอ เพื่อสร้าง
+    แผนที่ "โค้ดรถ -> ทะเบียนดิบ" ไว้ผูกให้ ``concrete_do`` ต่อ (endpoint นั้นมีแต่โค้ดรถเปล่าๆ
+    ไม่มีทะเบียนติดมาด้วย — ดู app/services/besttech.py)
+    """
+    target = parse_date(day)
+    started_at = now_utc()
+    api = client or BesttechClient()
+    # โหลด vehicle_master ครั้งเดียวแล้วใช้ซ้ำ (backfill หลายวันจะส่งตัวเดิมเข้ามา)
+    lookup = master or VehicleMasterLookup()
+
+    ensure_indexes()
+    log.info("Ingesting BESTTECH concrete GPS for %s", date_key(target))
+
+    try:
+        vehicle_rows, plate_by_code = api.get_vehicle_daily_report(target)
+        drivinglog_documents = [map_vehicle_daily(row, target, lookup) for row in vehicle_rows]
+
+        do_rows = api.get_do_report(target)
+        for row in do_rows:
+            row["_plate_raw"] = plate_by_code.get(row.get("vehicle_no"))
+        do_documents = [map_concrete_do(row, target, lookup) for row in do_rows]
+
+        result = BesttechIngestResult(
+            date=date_key(target),
+            drivinglog=_upsert(drivinglog_besttech_collection(), drivinglog_documents),
+            do=_upsert_do(do_besttech_collection(), do_documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("besttech", target, "error", started_at, error=exc)
+        raise
+    _log_etl_run("besttech", target, "success", started_at, result=result.as_dict())
+
+    log.info(
+        "Done %s — drivinglog_besttech %s/%s, do_besttech %s/%s, ไม่มีใน master %s คัน",
+        result.date,
+        result.drivinglog.written,
+        result.drivinglog.fetched,
+        result.do.written,
+        result.do.fetched,
+        len(result.plates_without_master),
+    )
+    return result
+
+
+def ingest_besttech_range(start: str | date, end: str | date) -> list[BesttechIngestResult]:
+    """Backfill an inclusive date range using a single API session."""
+    from datetime import timedelta
+
+    first, last = parse_date(start), parse_date(end)
+    if first > last:
+        first, last = last, first
+
+    api = BesttechClient()
+    lookup = VehicleMasterLookup()
+    results = []
+    current = first
+    while current <= last:
+        results.append(ingest_besttech_day(current, client=api, master=lookup))
+        current += timedelta(days=1)
+    return results
+
+
+@dataclass
+class NostraIngestResult:
+    date: str
+    drivinglog: CollectionResult
+    # จำนวนรถใน master_data.vehicle_master ที่โหลดมาใช้จับคู่
+    vehicles_in_master: int = 0
+    # ทะเบียนที่มีข้อมูล GPS แต่ยังไม่มีใน vehicle_master — branch/brand/fleet/plant จะเป็น null
+    plates_without_master: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def ingest_nostra_day(
+    day: str | date | None = None,
+    client: NostraClient | None = None,
+    master: VehicleMasterLookup | None = None,
+) -> NostraIngestResult:
+    """Fetch and store one calendar day of NOSTRA daily distance (mileage-diff).
+
+    ``None`` means yesterday (Asia/Bangkok). ต้องมี snapshot ของทั้งวัน ``day`` และวันถัดไป
+    (``day + 1``) อยู่แล้วใน ``nostra.currentLocation`` ถึงจะคำนวณระยะทางได้ — ดู
+    app/services/nostra.py ว่าทำไม
+    """
+    target = parse_date(day)
+    started_at = now_utc()
+    api = client or NostraClient()
+    # โหลด vehicle_master ครั้งเดียวแล้วใช้ซ้ำ (backfill หลายวันจะส่งตัวเดิมเข้ามา)
+    lookup = master or VehicleMasterLookup()
+
+    ensure_indexes()
+    log.info("Ingesting NOSTRA daily distance for %s", date_key(target))
+
+    try:
+        rows = api.get_daily_distance(target)
+        documents = [map_nostra_distance(row, target, lookup) for row in rows]
+
+        result = NostraIngestResult(
+            date=date_key(target),
+            drivinglog=_upsert(drivinglog_nostra_collection(), documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("nostra", target, "error", started_at, error=exc)
+        raise
+    _log_etl_run("nostra", target, "success", started_at, result=result.as_dict())
+
+    log.info(
+        "Done %s — drivinglog_nostra %s/%s, ไม่มีใน master %s คัน",
+        result.date,
+        result.drivinglog.written,
+        result.drivinglog.fetched,
+        len(result.plates_without_master),
+    )
+    return result
+
+
+def ingest_nostra_range(start: str | date, end: str | date) -> list[NostraIngestResult]:
+    """Backfill an inclusive date range."""
+    from datetime import timedelta
+
+    first, last = parse_date(start), parse_date(end)
+    if first > last:
+        first, last = last, first
+
+    api = NostraClient()
+    lookup = VehicleMasterLookup()
+    results = []
+    current = first
+    while current <= last:
+        results.append(ingest_nostra_day(current, client=api, master=lookup))
+        current += timedelta(days=1)
+    return results
+
+
+@dataclass
+class TerminusIngestResult:
+    date: str
+    distance: CollectionResult
+    # จำนวนรถใน master_data.vehicle_master ที่โหลดมาใช้จับคู่
+    vehicles_in_master: int = 0
+    # ทะเบียนที่มีข้อมูล GPS แต่ยังไม่มีใน vehicle_master — branch/brand/fleet/plant จะเป็น null
+    plates_without_master: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def ingest_terminus_day(
+    day: str | date | None = None,
+    client: TerminusClient | None = None,
+    master: VehicleMasterLookup | None = None,
+) -> TerminusIngestResult:
+    """Fetch and store one calendar day of TERMINUS driving-distance rows.
+
+    ``None`` means yesterday (Asia/Bangkok). ดึงรายชื่อทะเบียนทั้งหมดก่อนเสมอ (ไม่ cache
+    ข้ามวัน เผื่อมีรถเพิ่ม/ลดระหว่างรอบ backfill หลายวัน — เหมือน vid_list ของ HinoClient/
+    plate_by_gps_id ของ DtcClient) แล้วค่อยส่งไปกรองข้อมูลของวันนั้น ``gps_vendor`` ที่ไม่ใช่
+    "terminus" ถูกกรองทิ้งไปแล้วตั้งแต่ใน ``TerminusClient.get_daily_distance``
+    """
+    target = parse_date(day)
+    started_at = now_utc()
+    api = client or TerminusClient()
+    # โหลด vehicle_master ครั้งเดียวแล้วใช้ซ้ำ (backfill หลายวันจะส่งตัวเดิมเข้ามา)
+    lookup = master or VehicleMasterLookup()
+
+    ensure_indexes()
+    log.info("Ingesting TERMINUS driving distance for %s", date_key(target))
+
+    try:
+        plates = api.get_plate_numbers()
+        rows = api.get_daily_distance(target, plates) if plates else []
+        documents = [map_terminus_distance(row, target, lookup) for row in rows]
+
+        result = TerminusIngestResult(
+            date=date_key(target),
+            distance=_upsert(distance_terminus_collection(), documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("terminus", target, "error", started_at, error=exc)
+        raise
+    _log_etl_run("terminus", target, "success", started_at, result=result.as_dict())
+
+    log.info(
+        "Done %s — distance_terminus %s/%s, ไม่มีใน master %s คัน",
+        result.date,
+        result.distance.written,
+        result.distance.fetched,
+        len(result.plates_without_master),
+    )
+    return result
+
+
+def ingest_terminus_range(
+    start: str | date, end: str | date, chunk_days: int = 60
+) -> list[TerminusIngestResult]:
+    """Backfill an inclusive date range with as few TERMINUS API calls as possible.
+
+    เหมือน ``ingest_dtc_range`` — ยิงเป็นก้อนใหญ่ (``chunk_days`` วันต่อคำขอ ผ่าน
+    ``TerminusClient.get_range_distance``) แล้วกลุ่มผลลัพธ์ตาม ``date`` ในเครื่องก่อน upsert
+    ทีละวัน แทนที่จะวน ``ingest_terminus_day`` ทีละวัน (ยิง API 2 ครั้ง/วัน) ซึ่งช้ามากสำหรับ
+    backfill ย้อนหลังหลายเดือน
+    """
+    from datetime import timedelta
+
+    first, last = parse_date(start), parse_date(end)
+    if first > last:
+        first, last = last, first
+
+    api = TerminusClient()
+    lookup = VehicleMasterLookup()
+    ensure_indexes()
+
+    by_day: dict[str, list[dict]] = {}
+    try:
+        plates = api.get_plate_numbers()
+
+        chunk_start = first
+        while chunk_start <= last:
+            chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), last)
+            log.info(
+                "Fetching TERMINUS distance %s..%s", date_key(chunk_start), date_key(chunk_end)
+            )
+            for row in api.get_range_distance(chunk_start, chunk_end, plates):
+                row_date = row.get("date")
+                if not row_date:
+                    continue
+                by_day.setdefault(row_date, []).append(row)
+            chunk_start = chunk_end + timedelta(days=1)
+    except Exception as exc:
+        # ไม่รู้ว่าวันไหนใน range จะมี/ไม่มีข้อมูลจริง เพราะ fetch ยังไม่เสร็จ —
+        # log ว่า error ไว้ทุกวันที่ขอมา เพื่อให้เห็นใน etl_log ว่า backfill ช่วงนี้ล้มเหลวทั้งก้อน
+        fetch_failed_at = now_utc()
+        day_iter = first
+        while day_iter <= last:
+            _log_etl_run("terminus", day_iter, "error", fetch_failed_at, error=exc)
+            day_iter += timedelta(days=1)
+        raise
+
+    results = []
+    current = first
+    while current <= last:
+        key = date_key(current)
+        day_started_at = now_utc()
+        documents = [map_terminus_distance(row, current, lookup) for row in by_day.get(key, [])]
+        result = TerminusIngestResult(
+            date=key,
+            distance=_upsert(distance_terminus_collection(), documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+        _log_etl_run("terminus", current, "success", day_started_at, result=result.as_dict())
+        results.append(result)
+        current += timedelta(days=1)
+
+    log.info(
+        "Done TERMINUS backfill %s..%s — %s day(s), %s row(s) fetched total",
         date_key(first),
         date_key(last),
         len(results),

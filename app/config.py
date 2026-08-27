@@ -56,6 +56,21 @@ class Settings:
     DTC_TIMEOUT: int = int(os.getenv("DTC_TIMEOUT", "60"))
     DTC_RETRIES: int = int(os.getenv("DTC_RETRIES", "3"))
 
+    # --- BESTTECH (bestgeosystem.com — รถโม่ปูน/คอนกรีต) ---
+    # ยืนยันจากการยิงจริง: auth ส่งเป็น header "Authorization: Bearer <key>" (ไม่ใช่ header "apikey"
+    # ตรงๆ ตามที่คอมเมนต์เดิมในไฟล์ jobs/daily_besttech.py บอกไว้ — ลองแล้วได้ error.TokenNotFound)
+    BESTTECH_BASE_URL: str = os.getenv(
+        "BESTTECH_BASE_URL", "https://besttransportservice.bestgeosystem.com/apiservices"
+    )
+    BESTTECH_API_KEY: str = os.getenv("BESTTECH_API", "")
+    BESTTECH_TIMEOUT: int = int(os.getenv("BESTTECH_TIMEOUT", "60"))
+    BESTTECH_RETRIES: int = int(os.getenv("BESTTECH_RETRIES", "3"))
+    COLLECTION_DRIVINGLOG_BESTTECH: str = os.getenv(
+        "COLLECTION_DRIVINGLOG_BESTTECH", "drivinglog_besttech"
+    )
+    # ใบส่งคอนกรีตแต่ละใบ (concrete_do) — คนละโครงสร้างกับ drivinglog รายวัน จึงแยกคนละ collection
+    COLLECTION_DO_BESTTECH: str = os.getenv("COLLECTION_DO_BESTTECH", "do_besttech")
+
     # --- THAI TRACKING (tttwli.com) ---
     # ไม่มี REST API ให้เรียกตรงๆ — รายงานสรุปกิจกรรมประจำวันคำนวณฝั่ง browser จาก raw GPS ping
     # ผ่าน socket.io (ดู app/services/thaitracking.py) จึงต้องขับหน้าเว็บจริงด้วย headless browser
@@ -66,6 +81,27 @@ class Settings:
     THAITRACKING_TIMEOUT: int = int(os.getenv("THAITRACKING_TIMEOUT", "300"))
     COLLECTION_DRIVINGLOG_THAITRACKING: str = os.getenv(
         "COLLECTION_DRIVINGLOG_THAITRACKING", "drivinglog_thaitracking"
+    )
+
+    # --- NOSTRA (nostra.currentLocation — snapshot รายวันจาก DB อื่นใน cluster เดียวกัน) ---
+    # ไม่ใช่ REST API ภายนอก — อ่านตรงจาก MongoDB db "nostra" (คนละ db กับ "gps" แต่อยู่
+    # cluster เดียวกับ MONGO_URI) ดู app/services/nostra.py สำหรับที่มาของ mileage/snapshot_time
+    NOSTRA_DB: str = os.getenv("NOSTRA_DB", "nostra")
+    NOSTRA_COLLECTION: str = os.getenv("NOSTRA_COLLECTION", "currentLocation")
+    COLLECTION_DRIVINGLOG_NOSTRA: str = os.getenv(
+        "COLLECTION_DRIVINGLOG_NOSTRA", "drivinglog_nostra"
+    )
+
+    # --- TERMINUS (be-analytics.onrender.com) ---
+    # ตัวแปร env ชื่อ "API_TOKEN" ตรงๆ (ไม่ใช่ TERMINUS_API_TOKEN) — ตั้งใจของ Bew เอง
+    # เหมือนกับ BESTTECH_API_KEY ที่อ่านจาก env "BESTTECH_API" ด้านบน (attr ชื่อหนึ่ง env อีกชื่อหนึ่ง
+    # เป็นรูปแบบที่มีอยู่แล้วในไฟล์นี้)
+    TERMINUS_BASE_URL: str = os.getenv("TERMINUS_BASE_URL", "https://be-analytics.onrender.com")
+    TERMINUS_API_TOKEN: str = os.getenv("API_TOKEN", "")
+    TERMINUS_TIMEOUT: int = int(os.getenv("TERMINUS_TIMEOUT", "60"))
+    TERMINUS_RETRIES: int = int(os.getenv("TERMINUS_RETRIES", "3"))
+    COLLECTION_DISTANCE_TERMINUS: str = os.getenv(
+        "COLLECTION_DISTANCE_TERMINUS", "distance_terminus"
     )
 
     # --- Domain ---
@@ -122,6 +158,38 @@ class Settings:
         missing = [
             name
             for name in ("MONGO_URI", "DTC_API_TOKEN_KEY")
+            if not getattr(self, name)
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Missing required environment variables: {', '.join(missing)}"
+            )
+
+    def require_nostra(self) -> None:
+        """Mongo only — used by jobs/daily_nostra.py (อ่านจาก db nostra ใน cluster เดียวกัน)."""
+        missing = [name for name in ("MONGO_URI",) if not getattr(self, name)]
+        if missing:
+            raise RuntimeError(
+                f"Missing required environment variables: {', '.join(missing)}"
+            )
+
+    def require_besttech(self) -> None:
+        """Mongo + BESTTECH — used by jobs/daily_besttech.py."""
+        missing = [
+            name
+            for name in ("MONGO_URI", "BESTTECH_API_KEY")
+            if not getattr(self, name)
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Missing required environment variables: {', '.join(missing)}"
+            )
+
+    def require_terminus(self) -> None:
+        """Mongo + TERMINUS — used by jobs/daily_terminus.py."""
+        missing = [
+            name
+            for name in ("MONGO_URI", "TERMINUS_API_TOKEN")
             if not getattr(self, name)
         ]
         if missing:

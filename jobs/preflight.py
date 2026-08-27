@@ -1,6 +1,6 @@
 """ตรวจความพร้อมก่อนรัน ingest ของ 1 source — ให้ error บอกสาเหตุชัดแทนที่จะ exit 1 เปล่าๆ
 
-    python -m jobs.preflight --source songdee|hino|thaitracking|dtc   (default: songdee)
+    python -m jobs.preflight --source songdee|hino|thaitracking|dtc|terminus|besttech|nostra   (default: songdee)
 
 ตรวจตามลำดับ (เฉพาะ secrets/API ของ source ที่ระบุ — แต่ละ workflow เรียกด้วย --source
 ของตัวเอง จึงไม่ต้องมี secrets ของ source อื่นก็ผ่านได้):
@@ -30,6 +30,9 @@ _REQUIRE = {
     "hino": settings.require_hino,
     "thaitracking": settings.require_thaitracking,
     "dtc": settings.require_dtc,
+    "terminus": settings.require_terminus,
+    "besttech": settings.require_besttech,
+    "nostra": settings.require_nostra,
 }
 
 
@@ -134,11 +137,63 @@ def check_dtc() -> bool:
     return True
 
 
+def check_terminus() -> bool:
+    from app.services.terminus import TerminusClient
+
+    try:
+        plates = TerminusClient().get_plate_numbers()
+    except Exception as exc:
+        FAILED.append(
+            f"เรียก TERMINUS getVehiclePlateNumber ไม่ได้: {type(exc).__name__}: {exc}\n"
+            "   → ตรวจ API_TOKEN"
+        )
+        print("[3/3] terminus api FAIL — platenumber ไม่ได้")
+        return False
+    print(f"[3/3] terminus api OK   ({len(plates)} plates)")
+    return True
+
+
+def check_besttech() -> bool:
+    from app.services.besttech import BesttechClient
+    from app.utils.dates import yesterday_local
+
+    try:
+        rows = BesttechClient().get_vehicle_daily_raw(yesterday_local(), yesterday_local())
+    except Exception as exc:
+        FAILED.append(
+            f"เรียก BESTTECH concrete_vehicle_daily ไม่ได้: {type(exc).__name__}: {exc}\n"
+            "   → ตรวจ BESTTECH_API"
+        )
+        print("[3/3] besttech api FAIL — concrete_vehicle_daily ไม่ได้")
+        return False
+    print(f"[3/3] besttech api OK   ({len(rows)} engine-cycle row(s) เมื่อวาน)")
+    return True
+
+
+def check_nostra() -> bool:
+    from app.mongodb import get_client
+
+    try:
+        count = get_client()[settings.NOSTRA_DB][settings.NOSTRA_COLLECTION].estimated_document_count()
+    except Exception as exc:
+        FAILED.append(
+            f"อ่าน nostra.{settings.NOSTRA_COLLECTION} ไม่ได้: {type(exc).__name__}: {exc}\n"
+            "   → ตรวจว่า MONGO_URI มีสิทธิ์เข้าถึง db 'nostra' (คนละ db แต่คลัสเตอร์เดียวกัน)"
+        )
+        print("[3/3] nostra db   FAIL — อ่าน currentLocation ไม่ได้")
+        return False
+    print(f"[3/3] nostra db   OK   ({count} document(s) ใน {settings.NOSTRA_COLLECTION})")
+    return True
+
+
 _SOURCE_CHECK = {
     "songdee": check_songdee,
     "hino": check_hino,
     "thaitracking": check_thaitracking,
     "dtc": check_dtc,
+    "terminus": check_terminus,
+    "besttech": check_besttech,
+    "nostra": check_nostra,
 }
 
 

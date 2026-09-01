@@ -1,0 +1,72 @@
+name: GPS Daily Ingest — CARTRACK
+
+# ดึงระยะทางรายวันของรถแต่ละคันจาก Cartrack Fleet API (fleetapi-th.cartrack.com)
+# เข้า MongoDB (db = gps, collection = distance_cartrack) — ทุกวัน 09:35 น. ไทย
+#
+# GitHub Actions ใช้ UTC เสมอ ตั้ง TZ ใน runner ไม่มีผลกับ cron
+#   09:35 Asia/Bangkok = 02:35 UTC  ->  '35 2 * * *'
+#   เยื้องจาก SONGDEE(0)/HINO(5)/THAI TRACKING(10)/DTC(15)/TERMINUS(20)/BESTTECH(25)/
+#   NOSTRA(30) กันทุก workflow ยิง MongoDB/checkout พร้อมกันเป๊ะ — ตัว job เองอ่านวันที่จาก
+#   Asia/Bangkok (ดู app/utils/dates.py) จึงได้ "เมื่อวาน" ถูกต้องไม่ว่า cron จะหน่วงแค่ไหน
+
+on:
+  schedule:
+    - cron: "35 2 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "ดึงวันเดียว YYYY-MM-DD (เว้นว่าง = เมื่อวาน)"
+        required: false
+        type: string
+      start:
+        description: "Backfill: วันเริ่ม YYYY-MM-DD (ต้องใส่คู่กับ end)"
+        required: false
+        type: string
+      end:
+        description: "Backfill: วันสิ้นสุด YYYY-MM-DD"
+        required: false
+        type: string
+
+concurrency:
+  group: gps-daily-ingest-cartrack
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    # ระยะทางรายวันต้องยิง /vehicles/{registration}/odometer ทีละคัน (ต่างจาก source อื่นที่ได้
+    # ทั้งฟลีทในคำขอเดียว) จึงเผื่อเวลามากกว่า workflow อื่น โดยเฉพาะตอน backfill หลายวัน
+    timeout-minutes: 90
+
+    env:
+      MONGO_URI: ${{ secrets.MONGO_URI }}
+      CARTRACK_USERNAME: ${{ secrets.CARTRACK_USERNAME }}
+      CARTRACK_API_KEY: ${{ secrets.CARTRACK_API_KEY }}
+      MONGO_DB: gps
+      TIMEZONE: Asia/Bangkok
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # ตรวจ secrets / MongoDB / Cartrack basic auth ก่อน เพื่อให้รู้สาเหตุทันทีเวลาพัง
+      - name: Preflight check
+        run: python -m jobs.preflight --source cartrack
+
+      - name: Run ingest
+        run: |
+          if [ -n "${{ inputs.start }}" ] || [ -n "${{ inputs.end }}" ]; then
+            python -m jobs.daily_cartrack --start "${{ inputs.start }}" --end "${{ inputs.end }}"
+          elif [ -n "${{ inputs.date }}" ]; then
+            python -m jobs.daily_cartrack --date "${{ inputs.date }}"
+          else
+            python -m jobs.daily_cartrack
+          fi

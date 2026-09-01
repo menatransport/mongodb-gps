@@ -1,6 +1,6 @@
 """ตรวจความพร้อมก่อนรัน ingest ของ 1 source — ให้ error บอกสาเหตุชัดแทนที่จะ exit 1 เปล่าๆ
 
-    python -m jobs.preflight --source songdee|hino|thaitracking|dtc|terminus|besttech|nostra   (default: songdee)
+    python -m jobs.preflight --source songdee|hino|thaitracking|dtc|terminus|besttech|nostra|cartrack   (default: songdee)
 
 ตรวจตามลำดับ (เฉพาะ secrets/API ของ source ที่ระบุ — แต่ละ workflow เรียกด้วย --source
 ของตัวเอง จึงไม่ต้องมี secrets ของ source อื่นก็ผ่านได้):
@@ -33,6 +33,7 @@ _REQUIRE = {
     "terminus": settings.require_terminus,
     "besttech": settings.require_besttech,
     "nostra": settings.require_nostra,
+    "cartrack": settings.require_cartrack,
 }
 
 
@@ -186,6 +187,25 @@ def check_nostra() -> bool:
     return True
 
 
+def check_cartrack() -> bool:
+    from app.services.cartrack import CartrackClient
+
+    try:
+        registrations = CartrackClient().get_registrations()
+    except Exception as exc:
+        FAILED.append(
+            f"เรียก CARTRACK /vehicles ไม่ได้: {type(exc).__name__}: {exc}\n"
+            "   → ตรวจ CARTRACK_USERNAME / CARTRACK_API_KEY\n"
+            "     (api key จาก Fleetweb → Settings → API Settings ใช้เป็น password ของ basic auth)\n"
+            "     และ CARTRACK_BASE_URL ต้องเป็น server ของประเทศไทย\n"
+            "     (https://fleetapi-th.cartrack.com/rest — คนละ URL กับประเทศอื่น)"
+        )
+        print("[3/3] cartrack api FAIL — /vehicles ไม่ได้")
+        return False
+    print(f"[3/3] cartrack api OK   ({len(registrations)} vehicles)")
+    return True
+
+
 _SOURCE_CHECK = {
     "songdee": check_songdee,
     "hino": check_hino,
@@ -194,6 +214,7 @@ _SOURCE_CHECK = {
     "terminus": check_terminus,
     "besttech": check_besttech,
     "nostra": check_nostra,
+    "cartrack": check_cartrack,
 }
 
 

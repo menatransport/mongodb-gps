@@ -13,6 +13,7 @@ from pymongo import UpdateOne
 from pymongo.collection import Collection
 
 from app.mongodb import (
+    distance_cartrack_collection,
     distance_collection,
     distance_terminus_collection,
     do_besttech_collection,
@@ -26,6 +27,7 @@ from app.mongodb import (
     violation_collection,
 )
 from app.services.besttech import BesttechClient, map_concrete_do, map_vehicle_daily
+from app.services.cartrack import CartrackClient, map_distance as map_cartrack_distance
 from app.services.dtc import DtcClient, map_summary_trip as map_dtc_log
 from app.services.hino import HinoClient, map_driving_log
 from app.services.nostra import NostraClient, map_daily_distance as map_nostra_distance
@@ -873,4 +875,118 @@ def ingest_terminus_range(
         len(results),
         sum(len(v) for v in by_day.values()),
     )
+    return results
+
+
+@dataclass
+class CartrackIngestResult:
+    date: str
+    distance: CollectionResult
+    # จำนวนรถใน master_data.vehicle_master ที่โหลดมาใช้จับคู่
+    vehicles_in_master: int = 0
+    # ทะเบียนที่มีข้อมูล GPS แต่ยังไม่มีใน vehicle_master — branch/brand/fleet/plant จะเป็น null
+    plates_without_master: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def ingest_cartrack_day(
+    day: str | date | None = None,
+    client: CartrackClient | None = None,
+    master: VehicleMasterLookup | None = None,
+    vehicles: list[dict] | None = None,
+) -> CartrackIngestResult:
+    """Fetch and store one calendar day of CARTRACK daily distance.
+
+    ``None`` means yesterday (Asia/Bangkok). ระยะทางมาจาก ``/vehicles/{registration}/odometer``
+    ซึ่งยิงได้ทีละคัน — ``vehicles`` (ผลจาก ``/vehicles`` ทั้ง record) ให้ส่งเข้ามาซ้ำได้ตอน
+    backfill หลายวัน เพื่อไม่ต้องดึงรายชื่อรถใหม่ทุกวัน (คล้าย ``plates`` ของ terminus แต่ที่นี่
+    ประหยัดกว่ามาก เพราะรายชื่อรถถูกใช้เป็น path param ของทุกคำขอในวันนั้น)
+    """
+    target = parse_date(day)
+    started_at = now_utc()
+    api = client or CartrackClient()
+    # โหลด vehicle_master ครั้งเดียวแล้วใช้ซ้ำ (backfill หลายวันจะส่งตัวเดิมเข้ามา)
+    lookup = master or VehicleMasterLookup()
+
+    ensure_indexes()
+    log.info("Ingesting CARTRACK daily distance for %s", date_key(target))
+
+    try:
+        fleet = vehicles if vehicles is not None else api.get_vehicles()
+        rows = api.get_daily_distance(target, fleet) if fleet else []
+        documents = [map_cartrack_distance(row, target, lookup) for row in rows]
+
+        result = CartrackIngestResult(
+            date=date_key(target),
+            distance=_upsert(distance_cartrack_collection(), documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("cartrack", target, "error", started_at, error=exc)
+        raise
+    _log_etl_run("cartrack", target, "success", started_at, result=result.as_dict())
+
+    log.info(
+        "Done %s — distance_cartrack %s/%s, ไม่มีใน master %s คัน",
+        result.date,
+        result.distance.written,
+        result.distance.fetched,
+        len(result.plates_without_master),
+    )
+    return result
+
+
+def ingest_cartrack_range(start: str | date, end: str | date) -> list[CartrackIngestResult]:
+    """Backfill an inclusive date range, one day at a time.
+
+    ต่างจาก ``ingest_terminus_range``/``ingest_dtc_range`` ที่ยิงเป็นก้อนใหญ่แล้วค่อยกลุ่ม
+    ตามวัน — odometer ของ Cartrack รับช่วงได้ถึง 31 วันก็จริง แต่คืน "ระยะทางรวมทั้งช่วง"
+    ค่าเดียวโดยไม่แยกรายวัน จึงรวบไม่ได้ ต้องวนทีละวันเท่านั้น
+    รายชื่อรถกับ vehicle_master โหลดครั้งเดียวแล้วใช้ซ้ำทุกวันเพื่อลดจำนวนคำขอ
+
+    วันที่ ingest ไม่สำเร็จจะถูกข้ามแล้วไปต่อวันถัดไป ไม่ล้มทั้ง backfill — ช่วงย้อนหลังยาวๆ
+    ใช้เวลาหลายชั่วโมงและยิง API หลักพันครั้ง สะดุดกลางทางแล้วต้องเริ่มใหม่ทั้งหมดไม่คุ้ม
+    (แต่ละวันมี etl_log บันทึก error ไว้แล้วจาก ``ingest_cartrack_day`` — รันซ้ำเฉพาะวันนั้น
+    ได้ด้วย ``--date`` เพราะ upsert เป็น idempotent)
+    """
+    from datetime import timedelta
+
+    first, last = parse_date(start), parse_date(end)
+    if first > last:
+        first, last = last, first
+
+    api = CartrackClient()
+    lookup = VehicleMasterLookup()
+    fleet = api.get_vehicles()
+
+    total_days = (last - first).days + 1
+    results: list[CartrackIngestResult] = []
+    failed: list[str] = []
+    current = first
+    while current <= last:
+        day_number = (current - first).days + 1
+        log.info("CARTRACK backfill %s/%s — %s", day_number, total_days, date_key(current))
+        try:
+            results.append(
+                ingest_cartrack_day(current, client=api, master=lookup, vehicles=fleet)
+            )
+        except Exception as exc:
+            failed.append(date_key(current))
+            log.error("ข้าม %s — ingest ไม่สำเร็จ: %s", date_key(current), exc)
+        current += timedelta(days=1)
+
+    log.info(
+        "Done CARTRACK backfill %s..%s — สำเร็จ %s/%s วัน, %s คัน, รวม %s กม.",
+        date_key(first),
+        date_key(last),
+        len(results),
+        total_days,
+        len(fleet),
+        round(sum(r.distance.written for r in results)),
+    )
+    if failed:
+        log.warning("วันที่ต้องรันซ้ำ (%s วัน): %s", len(failed), ", ".join(failed))
     return results

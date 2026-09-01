@@ -104,6 +104,29 @@ class Settings:
         "COLLECTION_DISTANCE_TERMINUS", "distance_terminus"
     )
 
+    # --- CARTRACK FLEET API (fleetapi-th.cartrack.com) ---
+    # OpenAPI: https://developer.cartrack.com/openapi/openapi.yaml (v1.26.0824.1)
+    # Auth: HTTP Basic — "API key" ที่ Cartrack ให้มาคือตัว *password* ของ basic auth เอง
+    # ไม่ใช่ header แยก (ทั้ง spec มี securityScheme เดียวคือ BasicAuth) สร้างได้จาก
+    # Fleetweb → Settings → API Settings → Generate User Credentials
+    # ตั้งชื่อ env ว่า CARTRACK_API_KEY ให้ตรงกับที่หน้าเว็บเรียก แต่ใช้เป็น password ตอนยิงจริง
+    # ประเทศไทยมี base URL ของตัวเอง — spec ระบุ server แยกรายประเทศ ห้ามใช้ของประเทศอื่น
+    CARTRACK_BASE_URL: str = os.getenv(
+        "CARTRACK_BASE_URL", "https://fleetapi-th.cartrack.com/rest"
+    )
+    CARTRACK_USERNAME: str = os.getenv("CARTRACK_USERNAME", "")
+    CARTRACK_API_KEY: str = os.getenv("CARTRACK_API_KEY", "")
+    CARTRACK_TIMEOUT: int = int(os.getenv("CARTRACK_TIMEOUT", "60"))
+    CARTRACK_RETRIES: int = int(os.getenv("CARTRACK_RETRIES", "3"))
+    # /vehicles และ /trips เป็น paginated — default limit ของ API คือ 10 ซึ่งน้อยเกินไป
+    CARTRACK_PAGE_SIZE: int = int(os.getenv("CARTRACK_PAGE_SIZE", "200"))
+    # ระยะทางรายวันต้องยิง /vehicles/{registration}/odometer ทีละคัน — หน่วงเล็กน้อยระหว่างคัน
+    # กัน rate limit ฝั่ง Cartrack (หน่วยวินาที, 0 = ไม่หน่วง)
+    CARTRACK_THROTTLE_SECONDS: float = float(os.getenv("CARTRACK_THROTTLE_SECONDS", "0.2"))
+    COLLECTION_DISTANCE_CARTRACK: str = os.getenv(
+        "COLLECTION_DISTANCE_CARTRACK", "distance_cartrack"
+    )
+
     # --- Domain ---
     TIMEZONE: str = os.getenv("TIMEZONE", "Asia/Bangkok")
     PLATE_PREFIX: str = os.getenv("PLATE_PREFIX", "สบ.")
@@ -190,6 +213,19 @@ class Settings:
         missing = [
             name
             for name in ("MONGO_URI", "TERMINUS_API_TOKEN")
+            if not getattr(self, name)
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Missing required environment variables: {', '.join(missing)}"
+            )
+
+
+    def require_cartrack(self) -> None:
+        """Mongo + CARTRACK — used by jobs/daily_cartrack.py."""
+        missing = [
+            name
+            for name in ("MONGO_URI", "CARTRACK_USERNAME", "CARTRACK_API_KEY")
             if not getattr(self, name)
         ]
         if missing:

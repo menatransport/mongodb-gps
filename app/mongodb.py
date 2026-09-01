@@ -65,6 +65,10 @@ def distance_terminus_collection() -> Collection:
     return get_db()[settings.COLLECTION_DISTANCE_TERMINUS]
 
 
+def distance_cartrack_collection() -> Collection:
+    return get_db()[settings.COLLECTION_DISTANCE_CARTRACK]
+
+
 def etl_log_collection() -> Collection:
     return get_db()[settings.COLLECTION_ETL_LOG]
 
@@ -84,6 +88,7 @@ def ensure_indexes() -> None:
         drivinglog_besttech_collection(),
         drivinglog_nostra_collection(),
         distance_terminus_collection(),
+        distance_cartrack_collection(),
     ):
         collection.create_index(
             [("date_key", ASCENDING), ("vehicle_no", ASCENDING)],

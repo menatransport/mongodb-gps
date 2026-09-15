@@ -396,6 +396,12 @@ def etl_log_summary(
             "$group": {
                 "_id": {"source": "$source", "date_key": "$date_key"},
                 "status": {"$last": "$status"},
+                # "job" = พังก่อนเริ่มดึงข้อมูล (secret/auth), "ingest" = พังระหว่างดึง/เขียน
+                "stage": {"$last": "$stage"},
+                # เขียนลง collection ไหนจริง — ไว้จับเคส env ตั้งไม่ตรงกันระหว่าง CI กับ dev
+                "collections": {"$last": "$collections"},
+                # รันผ่านแต่ได้ 0 แถว — ต้องเห็นบน dashboard ด้วย ไม่งั้นจะเงียบเหมือนเคส TERMINUS
+                "is_empty": {"$last": "$is_empty"},
                 "finished_at": {"$last": "$finished_at"},
                 "error_message": {"$last": "$error_message"},
             }
@@ -406,6 +412,9 @@ def etl_log_summary(
                 "source": "$_id.source",
                 "date_key": "$_id.date_key",
                 "status": 1,
+                "stage": 1,
+                "collections": 1,
+                "is_empty": 1,
                 "finished_at": 1,
                 "error_message": 1,
             }

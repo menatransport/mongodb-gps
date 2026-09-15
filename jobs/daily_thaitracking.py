@@ -23,7 +23,11 @@ import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent))
 
 from app.config import settings  # noqa: E402
-from app.services.ingest import ingest_thaitracking_day, ingest_thaitracking_range  # noqa: E402
+from app.services.ingest import (  # noqa: E402
+    ingest_thaitracking_day,
+    ingest_thaitracking_range,
+    log_job_failure,
+)
 from app.services.thaitracking import ThaiTrackingClient  # noqa: E402
 from app.services.vehicle_master import VehicleMasterLookup  # noqa: E402
 from app.utils.dates import date_key, parse_date  # noqa: E402
@@ -69,9 +73,9 @@ def main() -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    settings.require_thaitracking()
-
     try:
+        # อยู่ใน try ด้วย เพื่อให้ secret ที่หายไปถูกบันทึกลง etl_log แทนที่จะเงียบหายไปเฉยๆ
+        settings.require_thaitracking()
         if args.start or args.end:
             if not (args.start and args.end):
                 parser.error("--start and --end must be used together")
@@ -82,6 +86,9 @@ def main() -> int:
             payload = ingest_thaitracking_day(args.date).as_dict()
     except Exception as exc:
         log.exception("Daily THAI TRACKING ingest failed: %s", exc)
+        # --dry-run ไม่แตะข้อมูลจริง จึงไม่ควรทิ้งร่องรอยใน etl_log
+        if not args.dry_run:
+            log_job_failure("thaitracking", args.start or args.date, exc)
         return 1
 
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))

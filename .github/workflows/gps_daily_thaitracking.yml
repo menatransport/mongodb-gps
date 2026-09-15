@@ -44,6 +44,9 @@ jobs:
 
     env:
       MONGO_URI: ${{ secrets.MONGO_URI }}
+      # ต้องระบุให้ตรงกับ .env เครื่อง dev — default ในโค้ดคือ "drivinglog_thaitracking" (ดู
+      # gps_daily_hino.yml สำหรับที่มาของปัญหา)
+      COLLECTION_DRIVINGLOG_THAITRACKING: distance_thaitracking
       THAITRACKING_USERNAME: ${{ secrets.THAITRACKING_USERNAME }}
       THAITRACKING_PASSWORD: ${{ secrets.THAITRACKING_PASSWORD }}
       MONGO_DB: gps

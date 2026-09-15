@@ -40,6 +40,47 @@ from app.utils.dates import date_key, month_key, now_utc, parse_date
 log = logging.getLogger(__name__)
 
 
+def _fetched_counts(result: dict | None) -> list[int]:
+    """ดึงค่า ``fetched`` ทุกตัวที่ซ้อนอยู่ใน result (บาง source เขียนหลาย collection ต่อวัน)"""
+    counts: list[int] = []
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            if isinstance(node.get("fetched"), int):
+                counts.append(node["fetched"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(result)
+    return counts
+
+
+def _collection_names(result: dict | None) -> list[str]:
+    """ชื่อ collection ทุกตัวที่รอบนั้นเขียนลงไปจริง (เรียงแล้ว, ไม่ซ้ำ)
+
+    จำเป็นเพราะชื่อ collection มาจาก env (``COLLECTION_*``) ไม่ได้ fix ในโค้ด — ถ้า CI กับ
+    เครื่อง dev ตั้งไม่ตรงกัน ข้อมูลจะไปกองคนละที่โดยไม่มีใครรู้ (เคย hit มาแล้วตอน CI เขียนลง
+    ``drivinglog_*`` ขณะที่รายงานอ่าน ``distance_*``) เก็บไว้ตรงนี้เพื่อให้ไล่ย้อนได้
+    """
+    names: set[str] = set()
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            if isinstance(node.get("collection"), str):
+                names.add(node["collection"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(result)
+    return sorted(names)
+
+
 def _log_etl_run(
     source: str,
     day: date,
@@ -47,23 +88,44 @@ def _log_etl_run(
     started_at,
     result: dict | None = None,
     error: Exception | None = None,
+    stage: str = "ingest",
 ) -> None:
     """บันทึกผลการ ingest 1 วันของ 1 source ลง ``etl_log`` — append-only (insert ทุกครั้ง
     ไม่ upsert) เพื่อให้เห็นประวัติการรันทุกรอบ รวมถึงรอบที่ error ก่อนจะสำเร็จในภายหลัง
+
+    ``stage`` บอกว่าพังตรงไหน: ``"ingest"`` = เข้ามาถึงขั้นดึง/เขียนข้อมูลแล้ว, ``"job"`` =
+    พังตั้งแต่ก่อนเริ่ม (env/secret ไม่ครบ, auth ไม่ผ่าน, สร้าง client ไม่สำเร็จ) ซึ่งเดิมไม่เคย
+    มีร่องรอยใน etl_log เลย
+
+    ``is_empty`` = รันผ่านแต่ดึงมาได้ 0 แถว — เคสเงียบที่อันตรายที่สุดเพราะ status ยังเป็น
+    success (TERMINUS เป็นแบบนี้ติดกัน 18 วันโดยไม่มีใครรู้) แยกฟิลด์ไว้ต่างหากแทนการเปลี่ยน
+    ค่า status เพื่อไม่ให้รายงานเดิมที่ filter ด้วย status พัง
+
+    ``result`` รับเข้ามาเพื่อสรุปเป็น ``is_empty`` กับ ``collections`` เท่านั้น — ตัวก้อนเต็ม
+    ไม่เก็บลง document เพราะใหญ่และทำให้ etl_log บวมโดยไม่ได้ใช้ (รายละเอียดรายคันอยู่ใน
+    collection ข้อมูลจริงอยู่แล้ว)
+
+    ``collections`` = ชื่อ collection ที่รอบนั้นเขียนลงไปจริง (list เพราะบาง source เขียน
+    มากกว่า 1 ที่ต่อวัน เช่น songdee เขียน violation + distance, besttech เขียน drivinglog + do)
 
     การเขียน log เองต้องไม่ทำให้ ingest ที่ทำสำเร็จ/ล้มเหลวอยู่แล้วพังซ้ำ — ถ้า insert ไม่ผ่าน
     (เช่น Mongo สะดุดชั่วคราว) แค่ log ข้อผิดพลาดไว้ ไม่ raise ทับของเดิม
     """
     finished_at = now_utc()
+    counts = _fetched_counts(result)
     document = {
         "source": source,
         "date_key": date_key(day),
         "etl_months": month_key(day),
         "status": status,
+        "stage": stage,
+        # รอบที่ error ยังไม่ทันได้ผลลัพธ์ -> list ว่าง
+        "collections": _collection_names(result),
+        # None = ไม่รู้ (รอบที่ error ยังไม่ทันได้ผลลัพธ์)
+        "is_empty": (not any(counts)) if counts else None,
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_seconds": round((finished_at - started_at).total_seconds(), 3),
-        "result": result,
         "error_type": type(error).__name__ if error else None,
         "error_message": str(error) if error else None,
     }
@@ -71,6 +133,28 @@ def _log_etl_run(
         etl_log_collection().insert_one(document)
     except Exception:
         log.exception("Failed to write etl_log for source=%s date=%s", source, date_key(day))
+
+
+def log_job_failure(
+    source: str,
+    day: str | date | None,
+    error: Exception,
+    started_at=None,
+) -> None:
+    """บันทึก fail ที่เกิด *ก่อน* จะเข้า ``ingest_*_day`` ลง etl_log (stage = ``"job"``).
+
+    ใช้จาก ``jobs/daily_*.py`` เพื่ออุดจุดบอดเดิม: ถ้า secret หาย / auth ไม่ผ่าน / สร้าง client
+    ไม่สำเร็จ จะไม่มีแถวใน etl_log เลยสักแถว ทำให้แยกไม่ออกว่า "วันนั้นไม่มีข้อมูล" เพราะต้นทาง
+    ไม่มีของ หรือเพราะงานไม่ได้รัน (เคส CARTRACK ที่เงียบไป 14 วัน)
+
+    ตัวมันเองต้องไม่ raise ทับ error เดิมที่ job กำลังจะรายงาน — ``_log_etl_run`` กลืน
+    ข้อผิดพลาดตอน insert ให้อยู่แล้ว ส่วน ``parse_date`` ที่อาจพังเองก็ครอบ try ไว้
+    """
+    try:
+        target = parse_date(day)
+    except Exception:
+        target = parse_date(None)
+    _log_etl_run(source, target, "error", started_at or now_utc(), error=error, stage="job")
 
 
 @dataclass

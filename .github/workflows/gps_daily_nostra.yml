@@ -43,6 +43,9 @@ jobs:
 
     env:
       MONGO_URI: ${{ secrets.MONGO_URI }}
+      # ต้องระบุให้ตรงกับ .env เครื่อง dev — default ในโค้ดคือ "drivinglog_nostra" (ดู
+      # gps_daily_hino.yml สำหรับที่มาของปัญหา)
+      COLLECTION_DRIVINGLOG_NOSTRA: distance_nostra
       MONGO_DB: gps
       TIMEZONE: Asia/Bangkok
       PYTHONIOENCODING: utf-8

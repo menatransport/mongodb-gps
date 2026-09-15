@@ -19,7 +19,11 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.par
 
 from app.config import settings  # noqa: E402
 from app.services.cartrack import CartrackClient, map_distance  # noqa: E402
-from app.services.ingest import ingest_cartrack_day, ingest_cartrack_range  # noqa: E402
+from app.services.ingest import (  # noqa: E402
+    ingest_cartrack_day,
+    ingest_cartrack_range,
+    log_job_failure,
+)
 from app.services.vehicle_master import VehicleMasterLookup  # noqa: E402
 from app.utils.dates import date_key, parse_date  # noqa: E402
 
@@ -68,9 +72,9 @@ def main() -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    settings.require_cartrack()
-
     try:
+        # อยู่ใน try ด้วย เพื่อให้ secret ที่หายไปถูกบันทึกลง etl_log แทนที่จะเงียบหายไปเฉยๆ
+        settings.require_cartrack()
         if args.start or args.end:
             if not (args.start and args.end):
                 parser.error("--start and --end must be used together")
@@ -81,6 +85,9 @@ def main() -> int:
             payload = ingest_cartrack_day(args.date).as_dict()
     except Exception as exc:
         log.exception("Daily CARTRACK ingest failed: %s", exc)
+        # --dry-run ไม่แตะข้อมูลจริง จึงไม่ควรทิ้งร่องรอยใน etl_log
+        if not args.dry_run:
+            log_job_failure("cartrack", args.start or args.date, exc)
         return 1
 
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))

@@ -39,6 +39,9 @@ jobs:
     env:
       MONGO_URI: ${{ secrets.MONGO_URI }}
       BESTTECH_API: ${{ secrets.BESTTECH_API }}
+      # ต้องระบุให้ตรงกับ .env เครื่อง dev — default ในโค้ดคือ "drivinglog_besttech" (ดู
+      # gps_daily_hino.yml สำหรับที่มาของปัญหา) ส่วน do_besttech ตรงกันอยู่แล้วไม่ต้องตั้ง
+      COLLECTION_DRIVINGLOG_BESTTECH: distance_besttech
       MONGO_DB: gps
       TIMEZONE: Asia/Bangkok
       PYTHONIOENCODING: utf-8

@@ -39,6 +39,9 @@ jobs:
       MONGO_URI: ${{ secrets.MONGO_URI }}
       HINO_USERNAME: ${{ secrets.HINO_USERNAME }}
       HINO_PASSWORD: ${{ secrets.HINO_PASSWORD }}
+      # ต้องระบุให้ตรงกับ .env เครื่อง dev — ค่า default ในโค้ดคือ "drivinglog_hino" ซึ่งคนละ
+      # collection กับที่รายงานใช้จริง ถ้าไม่ตั้งตรงนี้ข้อมูลจะไปกองอีกที่โดยไม่มีใครรู้
+      COLLECTION_DRIVINGLOG_HINO: distance_hino
       MONGO_DB: gps
       TIMEZONE: Asia/Bangkok
       PYTHONIOENCODING: utf-8

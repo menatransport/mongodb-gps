@@ -45,6 +45,9 @@ jobs:
     env:
       MONGO_URI: ${{ secrets.MONGO_URI }}
       DTC_API_TOKEN_KEY: ${{ secrets.DTC_API_TOKEN_KEY }}
+      # ต้องระบุให้ตรงกับ .env เครื่อง dev — default ในโค้ดคือ "drivinglog_dtc" (ดู
+      # gps_daily_hino.yml สำหรับที่มาของปัญหา)
+      COLLECTION_DRIVINGLOG_DTC: distance_dtc
       MONGO_DB: gps
       TIMEZONE: Asia/Bangkok
       PYTHONIOENCODING: utf-8

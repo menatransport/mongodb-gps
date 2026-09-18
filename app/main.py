@@ -12,6 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.mongodb import (
     distance_collection,
+    do_besttech_collection,
+    drivinglog_besttech_collection,
     drivinglog_dtc_collection,
     drivinglog_hino_collection,
     drivinglog_thaitracking_collection,
@@ -20,9 +22,12 @@ from app.mongodb import (
     ping,
     violation_collection,
 )
+from app.services.besttech import BesttechError
 from app.services.dtc import DtcError
 from app.services.hino import HinoError
 from app.services.ingest import (
+    ingest_besttech_day,
+    ingest_besttech_range,
     ingest_day,
     ingest_dtc_day,
     ingest_dtc_range,
@@ -81,6 +86,8 @@ def health() -> dict:
             settings.COLLECTION_DRIVINGLOG_HINO,
             settings.COLLECTION_DRIVINGLOG_THAITRACKING,
             settings.COLLECTION_DRIVINGLOG_DTC,
+            settings.COLLECTION_DRIVINGLOG_BESTTECH,
+            settings.COLLECTION_DO_BESTTECH,
         ],
     }
 
@@ -183,6 +190,32 @@ def run_dtc_backfill(
     try:
         results = ingest_dtc_range(start, end)
     except DtcError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"days": len(results), "results": [r.as_dict() for r in results]}
+
+
+@app.post("/ingest/besttech", summary="Fetch one day from BESTTECH and upsert into MongoDB")
+def run_besttech_ingest(
+    date: str | None = Query(None, description="YYYY-MM-DD — defaults to yesterday"),
+) -> dict:
+    try:
+        return ingest_besttech_day(date).as_dict()
+    except BesttechError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/ingest/besttech/range", summary="Backfill an inclusive date range from BESTTECH")
+def run_besttech_backfill(
+    start: str = Query(..., description="YYYY-MM-DD"),
+    end: str = Query(..., description="YYYY-MM-DD"),
+) -> dict:
+    try:
+        results = ingest_besttech_range(start, end)
+    except BesttechError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -324,7 +357,117 @@ def list_drivinglog_dtc(
     )
 
 
-@app.get("/gps/status", summary="Latest ingested day per collection (SONGDEE + HINO + THAI TRACKING + DTC)")
+@app.get("/besttech/distance", summary="ระยะทางรายวันของรถโม่ปูน BESTTECH (1 แถว/คัน/วัน)")
+def list_distance_besttech(
+    date: str | None = Query(None, description="วันเดียว รูปแบบ YYYY-MM-DD เช่น 2026-09-13"),
+    month: str | None = Query(None, description="เดือนเดียว รูปแบบ YYYY-MM เช่น 2026-09"),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    vehicle_no: str | None = Query(None, description="Normalised plate, e.g. สบ.71-1569"),
+    branch: str | None = Query(None, description="สาขา (จาก vehicle_master)"),
+    fleet: str | None = Query(None, description="ฟลีท (จาก vehicle_master)"),
+    plant: str | None = Query(None, description="โรงงาน (จาก vehicle_master)"),
+    brand: str | None = Query(None, description="ยี่ห้อรถ (จาก vehicle_master)"),
+    limit: int = Query(200, ge=1, le=2000),
+    skip: int = Query(0, ge=0),
+) -> dict:
+    """``date`` เป็นทางลัดของวันเดียว — เทียบเท่า ``date_from=date_to=<date>``"""
+    if date:
+        date_from = date_to = date
+    return _query(
+        drivinglog_besttech_collection(), date_from, date_to, vehicle_no, limit, skip,
+        month, branch, fleet, plant, brand,
+    )
+
+
+@app.get("/besttech/distance/summary", summary="สรุประยะทางรวม BESTTECH ของช่วงที่เลือก")
+def summary_distance_besttech(
+    date: str | None = Query(None, description="วันเดียว รูปแบบ YYYY-MM-DD เช่น 2026-09-13"),
+    month: str | None = Query(None, description="เดือนเดียว รูปแบบ YYYY-MM"),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    branch: str | None = Query(None),
+    fleet: str | None = Query(None),
+) -> dict:
+    """ยอดรวมระยะทาง (กม.) + จำนวนคัน ของช่วงที่เลือก — ไว้ทำ dashboard โดยไม่ต้องดึงทุกแถว"""
+    if date:
+        date_from = date_to = date
+    criteria: dict = {}
+    if month:
+        criteria["etl_months"] = month
+    if branch:
+        criteria["branch"] = branch
+    if fleet:
+        criteria["fleet"] = fleet
+    if date_from or date_to:
+        window: dict = {}
+        if date_from:
+            window["$gte"] = date_key(parse_date(date_from))
+        if date_to:
+            window["$lte"] = date_key(parse_date(date_to))
+        criteria["date_key"] = window
+
+    pipeline = [
+        {"$match": criteria},
+        {
+            "$group": {
+                "_id": None,
+                "vehicles": {"$addToSet": "$vehicle_no"},
+                "documents": {"$sum": 1},
+                "total_distance_km": {"$sum": "$distance_km"},
+                "total_volume": {"$sum": "$volume"},
+                "total_number_of_job": {"$sum": "$number_of_job"},
+                "total_engine_on_minutes": {"$sum": "$engine_on_minutes"},
+            }
+        },
+        {
+            "$project": {
+                "_id": 0,
+                "documents": 1,
+                "vehicles": {"$size": "$vehicles"},
+                "total_distance_km": {"$round": ["$total_distance_km", 2]},
+                "total_volume": {"$round": ["$total_volume", 2]},
+                "total_number_of_job": 1,
+                "total_engine_on_minutes": 1,
+            }
+        },
+    ]
+    rows = list(drivinglog_besttech_collection().aggregate(pipeline))
+    totals = rows[0] if rows else {
+        "documents": 0,
+        "vehicles": 0,
+        "total_distance_km": 0,
+        "total_volume": 0,
+        "total_number_of_job": 0,
+        "total_engine_on_minutes": 0,
+    }
+    return {"filter": {"date_from": date_from, "date_to": date_to, "month": month,
+                       "branch": branch, "fleet": fleet}, **totals}
+
+
+@app.get("/besttech/do", summary="ใบส่งคอนกรีต (delivery order) ของ BESTTECH")
+def list_do_besttech(
+    date: str | None = Query(None, description="วันเดียว รูปแบบ YYYY-MM-DD เช่น 2026-09-13"),
+    month: str | None = Query(None, description="เดือนเดียว รูปแบบ YYYY-MM"),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    vehicle_no: str | None = Query(None),
+    branch: str | None = Query(None),
+    fleet: str | None = Query(None),
+    plant: str | None = Query(None),
+    brand: str | None = Query(None),
+    limit: int = Query(200, ge=1, le=2000),
+    skip: int = Query(0, ge=0),
+) -> dict:
+    if date:
+        date_from = date_to = date
+    return _query(
+        do_besttech_collection(), date_from, date_to, vehicle_no, limit, skip,
+        month, branch, fleet, plant, brand,
+    )
+
+
+@app.get("/gps/status", summary="Latest ingested day per collection (SONGDEE + HINO + THAI TRACKING + DTC + BESTTECH)")
 def ingest_status() -> dict:
     out = {"expected_latest": date_key(yesterday_local())}
     for name, collection in (
@@ -333,6 +476,8 @@ def ingest_status() -> dict:
         ("drivinglog_hino", drivinglog_hino_collection()),
         ("drivinglog_thaitracking", drivinglog_thaitracking_collection()),
         ("drivinglog_dtc", drivinglog_dtc_collection()),
+        ("drivinglog_besttech", drivinglog_besttech_collection()),
+        ("do_besttech", do_besttech_collection()),
     ):
         latest = collection.find_one({}, {"_id": 0, "date_key": 1}, sort=[("date_key", -1)])
         out[name] = {
@@ -344,7 +489,7 @@ def ingest_status() -> dict:
 
 @app.get("/etl/log", summary="ประวัติผลการ ingest รายวัน (success/error) ของทุก source")
 def list_etl_log(
-    source: str | None = Query(None, description="songdee | hino | thaitracking | dtc"),
+    source: str | None = Query(None, description="songdee | hino | thaitracking | dtc | besttech"),
     status: str | None = Query(None, description="success หรือ error"),
     month: str | None = Query(None, description="เดือนเดียว รูปแบบ YYYY-MM เช่น 2026-08"),
     date_from: str | None = Query(None),

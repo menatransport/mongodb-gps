@@ -26,7 +26,12 @@ from app.mongodb import (
     etl_log_collection,
     violation_collection,
 )
-from app.services.besttech import BesttechClient, map_concrete_do, map_vehicle_daily
+from app.services.besttech import (
+    BesttechClient,
+    map_concrete_do,
+    map_vehicle_daily,
+    pick_vehicle_daily,
+)
 from app.services.cartrack import CartrackClient, map_distance as map_cartrack_distance
 from app.services.dtc import DtcClient, map_summary_trip as map_dtc_log
 from app.services.hino import HinoClient, map_driving_log
@@ -683,6 +688,55 @@ class BesttechIngestResult:
         return asdict(self)
 
 
+# เพดานช่วงวันที่ของ BESTTECH ทั้งสอง endpoint — ขอเกิน 7 วันจะได้ error.DateTime_RangeExceed_7
+BESTTECH_MAX_RANGE_DAYS = 7
+
+
+def _store_besttech_day(
+    day: date,
+    vehicle_rows: list[dict],
+    do_rows: list[dict],
+    lookup: VehicleMasterLookup,
+    started_at,
+) -> BesttechIngestResult:
+    """แปลง raw rows ของ 1 วัน -> เขียนลง 2 collection + บันทึก etl_log.
+
+    ใช้ร่วมกันระหว่างการดึงรายวัน (``ingest_besttech_day``) กับการ backfill แบบดึงเป็นช่วง
+    (``ingest_besttech_range``) เพื่อให้ logic การ dedupe/เขียนเป็นชุดเดียวกัน
+    """
+    try:
+        picked_rows, plate_by_code = pick_vehicle_daily(vehicle_rows)
+        drivinglog_documents = [map_vehicle_daily(row, day, lookup) for row in picked_rows]
+
+        for row in do_rows:
+            row["_plate_raw"] = plate_by_code.get(row.get("vehicle_no"))
+        do_documents = [map_concrete_do(row, day, lookup) for row in do_rows]
+
+        result = BesttechIngestResult(
+            date=date_key(day),
+            drivinglog=_upsert(drivinglog_besttech_collection(), drivinglog_documents),
+            do=_upsert_do(do_besttech_collection(), do_documents),
+            vehicles_in_master=len(lookup),
+            plates_without_master=sorted(lookup.unmatched_plates),
+        )
+    except Exception as exc:
+        _log_etl_run("besttech", day, "error", started_at, error=exc)
+        raise
+    _log_etl_run("besttech", day, "success", started_at, result=result.as_dict())
+
+    log.info(
+        "Done %s — drivinglog_besttech %s/%s (จาก %s แถวดิบ), do_besttech %s/%s, ไม่มีใน master %s คัน",
+        result.date,
+        result.drivinglog.written,
+        result.drivinglog.fetched,
+        len(vehicle_rows),
+        result.do.written,
+        result.do.fetched,
+        len(result.plates_without_master),
+    )
+    return result
+
+
 def ingest_besttech_day(
     day: str | date | None = None,
     client: BesttechClient | None = None,
@@ -704,53 +758,77 @@ def ingest_besttech_day(
     log.info("Ingesting BESTTECH concrete GPS for %s", date_key(target))
 
     try:
-        vehicle_rows, plate_by_code = api.get_vehicle_daily_report(target)
-        drivinglog_documents = [map_vehicle_daily(row, target, lookup) for row in vehicle_rows]
-
-        do_rows = api.get_do_report(target)
-        for row in do_rows:
-            row["_plate_raw"] = plate_by_code.get(row.get("vehicle_no"))
-        do_documents = [map_concrete_do(row, target, lookup) for row in do_rows]
-
-        result = BesttechIngestResult(
-            date=date_key(target),
-            drivinglog=_upsert(drivinglog_besttech_collection(), drivinglog_documents),
-            do=_upsert_do(do_besttech_collection(), do_documents),
-            vehicles_in_master=len(lookup),
-            plates_without_master=sorted(lookup.unmatched_plates),
-        )
+        vehicle_rows = api.get_vehicle_daily_raw(target, target)
+        do_rows = api.get_do_raw(target, target)
     except Exception as exc:
         _log_etl_run("besttech", target, "error", started_at, error=exc)
         raise
-    _log_etl_run("besttech", target, "success", started_at, result=result.as_dict())
-
-    log.info(
-        "Done %s — drivinglog_besttech %s/%s, do_besttech %s/%s, ไม่มีใน master %s คัน",
-        result.date,
-        result.drivinglog.written,
-        result.drivinglog.fetched,
-        result.do.written,
-        result.do.fetched,
-        len(result.plates_without_master),
-    )
-    return result
+    return _store_besttech_day(target, vehicle_rows, do_rows, lookup, started_at)
 
 
-def ingest_besttech_range(start: str | date, end: str | date) -> list[BesttechIngestResult]:
-    """Backfill an inclusive date range using a single API session."""
+def _group_by_day(rows: list[dict], field_name: str) -> dict[str, list[dict]]:
+    """จัดกลุ่ม raw rows ตามวัน (``date`` ของ concrete_vehicle_daily / ``doc_date`` ของ concrete_do)."""
+    grouped: dict[str, list[dict]] = {}
+    undated = 0
+    for row in rows:
+        key = str(row.get(field_name) or "").strip()[:10]
+        if not key:
+            undated += 1
+            continue
+        grouped.setdefault(key, []).append(row)
+    if undated:
+        log.warning("BESTTECH: %s แถวไม่มีฟิลด์ %s — ข้ามไป", undated, field_name)
+    return grouped
+
+
+def ingest_besttech_range(
+    start: str | date, end: str | date, chunk_days: int = BESTTECH_MAX_RANGE_DAYS
+) -> list[BesttechIngestResult]:
+    """Backfill an inclusive date range.
+
+    ทั้งสอง endpoint รับช่วงวันที่ได้ และทุกแถวมีวันติดมาด้วย (``date`` / ``doc_date``) จึงดึงทีละ
+    ก้อนละไม่เกิน 7 วัน (เพดานของต้นทาง — เกินกว่านั้นได้ ``error.DateTime_RangeExceed_7`` กลับมา)
+    แล้วค่อยแยกเป็นรายวันตอนเขียน — ลด request ลง 7 เท่าเทียบกับการยิงวันละ 2 ครั้ง ซึ่งสำคัญมาก
+    เพราะต้นทาง rate-limit ไว (``error.TooManyRequests``)
+    """
     from datetime import timedelta
 
     first, last = parse_date(start), parse_date(end)
     if first > last:
         first, last = last, first
 
+    chunk_days = max(1, min(chunk_days, BESTTECH_MAX_RANGE_DAYS))
+
     api = BesttechClient()
     lookup = VehicleMasterLookup()
-    results = []
-    current = first
-    while current <= last:
-        results.append(ingest_besttech_day(current, client=api, master=lookup))
-        current += timedelta(days=1)
+    ensure_indexes()
+
+    results: list[BesttechIngestResult] = []
+    chunk_start = first
+    while chunk_start <= last:
+        chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), last)
+        log.info("Ingesting BESTTECH concrete GPS for %s..%s", chunk_start, chunk_end)
+
+        vehicle_by_day = _group_by_day(api.get_vehicle_daily_raw(chunk_start, chunk_end), "date")
+        do_by_day = _group_by_day(api.get_do_raw(chunk_start, chunk_end), "doc_date")
+
+        current = chunk_start
+        while current <= chunk_end:
+            key = date_key(current)
+            results.append(
+                _store_besttech_day(
+                    current,
+                    vehicle_by_day.get(key, []),
+                    do_by_day.get(key, []),
+                    lookup,
+                    now_utc(),
+                )
+            )
+            current += timedelta(days=1)
+        chunk_start = chunk_end + timedelta(days=1)
+        if chunk_start <= last:
+            # เว้นจังหวะก่อนก้อนถัดไป — ต้นทางตอบ error.TooManyRequests ถ้ายิงติดกันเร็วเกินไป
+            time.sleep(5)
     return results
 
 

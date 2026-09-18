@@ -63,8 +63,11 @@ class Settings:
         "BESTTECH_BASE_URL", "https://besttransportservice.bestgeosystem.com/apiservices"
     )
     BESTTECH_API_KEY: str = os.getenv("BESTTECH_API", "")
-    BESTTECH_TIMEOUT: int = int(os.getenv("BESTTECH_TIMEOUT", "60"))
-    BESTTECH_RETRIES: int = int(os.getenv("BESTTECH_RETRIES", "3"))
+    BESTTECH_TIMEOUT: int = int(os.getenv("BESTTECH_TIMEOUT", "180"))
+    BESTTECH_RETRIES: int = int(os.getenv("BESTTECH_RETRIES", "5"))
+    # โควตา retry เฉพาะเคส error.TooManyRequests — แยกจาก BESTTECH_RETRIES เพราะต้นทางต้องใช้
+    # เวลาราว 30-45 วินาทีกว่าจะรับคำขอถัดไป (ดู BesttechClient._post)
+    BESTTECH_RATE_LIMIT_RETRIES: int = int(os.getenv("BESTTECH_RATE_LIMIT_RETRIES", "10"))
     COLLECTION_DRIVINGLOG_BESTTECH: str = os.getenv(
         "COLLECTION_DRIVINGLOG_BESTTECH", "drivinglog_besttech"
     )

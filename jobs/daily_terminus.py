@@ -2,7 +2,7 @@
 
 Run standalone:
 
-    python -m jobs.daily_terminus                 # yesterday
+    python -m jobs.daily_terminus                 # today - 2 (ต้นทางปล่อยวัน D ตอนเช้า D+2)
     python -m jobs.daily_terminus --date 2026-08-23
     python -m jobs.daily_terminus --start 2026-08-01 --end 2026-08-23
     python -m jobs.daily_terminus --dry-run        # fetch + map, write nothing
@@ -23,9 +23,9 @@ from app.services.ingest import (  # noqa: E402
     ingest_terminus_range,
     log_job_failure,
 )
-from app.services.terminus import TerminusClient, map_distance  # noqa: E402
+from app.services.terminus import TerminusClient, default_day, map_distance  # noqa: E402
 from app.services.vehicle_master import VehicleMasterLookup  # noqa: E402
-from app.utils.dates import date_key, parse_date  # noqa: E402
+from app.utils.dates import date_key, parse_date, today_local  # noqa: E402
 
 log = logging.getLogger("daily_terminus")
 
@@ -51,7 +51,7 @@ def _dry_run(day) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="TERMINUS (be-analytics.onrender.com) driving-distance → MongoDB daily ingest")
-    parser.add_argument("--date", help="YYYY-MM-DD (default: yesterday, Asia/Bangkok)")
+    parser.add_argument("--date", help="YYYY-MM-DD (default: today - 2, Asia/Bangkok)")
     parser.add_argument("--start", help="Backfill start date, YYYY-MM-DD")
     parser.add_argument("--end", help="Backfill end date, YYYY-MM-DD")
     parser.add_argument("--dry-run", action="store_true", help="Fetch and map without writing")
@@ -75,14 +75,14 @@ def main() -> int:
                 parser.error("--start and --end must be used together")
             payload = {"results": [r.as_dict() for r in ingest_terminus_range(args.start, args.end)]}
         elif args.dry_run:
-            payload = _dry_run(parse_date(args.date))
+            payload = _dry_run(parse_date(args.date) if args.date else default_day(today_local()))
         else:
             payload = ingest_terminus_day(args.date).as_dict()
     except Exception as exc:
         log.exception("Daily TERMINUS ingest failed: %s", exc)
         # --dry-run ไม่แตะข้อมูลจริง จึงไม่ควรทิ้งร่องรอยใน etl_log
         if not args.dry_run:
-            log_job_failure("terminus", args.start or args.date, exc)
+            log_job_failure("terminus", args.start or args.date or default_day(today_local()), exc)
         return 1
 
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))

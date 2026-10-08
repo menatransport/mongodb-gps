@@ -8,6 +8,9 @@ name: GPS Daily Ingest — TERMINUS
 #   เยื้องจาก SONGDEE(0)/HINO(5)/THAI TRACKING(10)/DTC(15) กันห้า workflow ยิง MongoDB/checkout
 #   พร้อมกันเป๊ะ — ตัว job เองอ่านวันที่จาก Asia/Bangkok (ดู app/utils/dates.py) จึงได้ "เมื่อวาน"
 #   ถูกต้องไม่ว่า cron ของ GitHub จะหน่วงแค่ไหน
+#
+# หมายเหตุ: ต้นทางปล่อยข้อมูลวัน D ราว 05:15–06:20 น. ไทยของวัน D+2 — job นี้จึงดึง "วันนี้ - 2"
+# (ไม่ใช่เมื่อวาน) และถ้าได้ 0 แถวจะ fail ให้เห็นใน Actions + etl_log แทนที่จะ success เงียบๆ
 
 on:
   schedule:

@@ -37,10 +37,15 @@ from app.services.dtc import DtcClient, map_summary_trip as map_dtc_log
 from app.services.hino import HinoClient, map_driving_log
 from app.services.nostra import NostraClient, map_daily_distance as map_nostra_distance
 from app.services.songdee import SongdeeClient, map_distance, map_violation
-from app.services.terminus import TerminusClient, map_distance as map_terminus_distance
+from app.services.terminus import (
+    TerminusClient,
+    TerminusNoDataError,
+    default_day as terminus_default_day,
+    map_distance as map_terminus_distance,
+)
 from app.services.thaitracking import ThaiTrackingClient, map_drivinglog as map_thaitracking_log
 from app.services.vehicle_master import VehicleMasterLookup
-from app.utils.dates import date_key, month_key, now_utc, parse_date
+from app.utils.dates import date_key, month_key, now_utc, parse_date, today_local
 
 log = logging.getLogger(__name__)
 
@@ -928,12 +933,14 @@ def ingest_terminus_day(
 ) -> TerminusIngestResult:
     """Fetch and store one calendar day of TERMINUS driving-distance rows.
 
-    ``None`` means yesterday (Asia/Bangkok). ดึงรายชื่อทะเบียนทั้งหมดก่อนเสมอ (ไม่ cache
+    ``None`` = วันนี้ลบ ``terminus.LAG_DAYS`` (Asia/Bangkok) — ต้นทางปล่อยข้อมูลวัน D ตอนเช้าวัน
+    D+2 ถ้าได้ 0 แถวจะ raise ``TerminusNoDataError`` (etl_log = error) แทนที่จะบันทึกเป็น
+    success ว่างๆ เหมือนเดิม ดึงรายชื่อทะเบียนทั้งหมดก่อนเสมอ (ไม่ cache
     ข้ามวัน เผื่อมีรถเพิ่ม/ลดระหว่างรอบ backfill หลายวัน — เหมือน vid_list ของ HinoClient/
     plate_by_gps_id ของ DtcClient) แล้วค่อยส่งไปกรองข้อมูลของวันนั้น ``gps_vendor`` ที่ไม่ใช่
     "terminus" ถูกกรองทิ้งไปแล้วตั้งแต่ใน ``TerminusClient.get_daily_distance``
     """
-    target = parse_date(day)
+    target = parse_date(day) if day is not None else terminus_default_day(today_local())
     started_at = now_utc()
     api = client or TerminusClient()
     # โหลด vehicle_master ครั้งเดียวแล้วใช้ซ้ำ (backfill หลายวันจะส่งตัวเดิมเข้ามา)
@@ -944,7 +951,14 @@ def ingest_terminus_day(
 
     try:
         plates = api.get_plate_numbers()
-        rows = api.get_daily_distance(target, plates) if plates else []
+        if not plates:
+            raise TerminusNoDataError("/drivingdistance/platenumber คืนรายชื่อทะเบียนว่าง")
+        rows = api.get_daily_distance(target, plates)
+        if not rows:
+            raise TerminusNoDataError(
+                f"ต้นทางยังไม่มีแถว terminus ของวันที่ {date_key(target)} "
+                "(ปกติปล่อยราว 06:20 น. ของวัน D+2)"
+            )
         documents = [map_terminus_distance(row, target, lookup) for row in rows]
 
         result = TerminusIngestResult(
@@ -989,6 +1003,7 @@ def ingest_terminus_range(
     ensure_indexes()
 
     by_day: dict[str, list[dict]] = {}
+    empty_days: list[str] = []
     try:
         plates = api.get_plate_numbers()
 
@@ -1019,7 +1034,20 @@ def ingest_terminus_range(
     while current <= last:
         key = date_key(current)
         day_started_at = now_utc()
-        documents = [map_terminus_distance(row, current, lookup) for row in by_day.get(key, [])]
+        day_rows = by_day.get(key, [])
+        if not day_rows:
+            # วันที่ไม่มีแถวเลยต้องเห็นเป็น error ใน etl_log — ไม่ใช่ success ว่างๆ ที่ไม่มีใครเห็น
+            _log_etl_run(
+                "terminus",
+                current,
+                "error",
+                day_started_at,
+                error=TerminusNoDataError(f"ต้นทางไม่มีแถว terminus ของวันที่ {key}"),
+            )
+            empty_days.append(key)
+            current += timedelta(days=1)
+            continue
+        documents = [map_terminus_distance(row, current, lookup) for row in day_rows]
         result = TerminusIngestResult(
             date=key,
             distance=_upsert(distance_terminus_collection(), documents),
@@ -1037,6 +1065,9 @@ def ingest_terminus_range(
         len(results),
         sum(len(v) for v in by_day.values()),
     )
+    if empty_days:
+        # เขียนวันที่มีข้อมูลไปแล้ว — raise ท้ายสุดเพื่อให้ job exit non-zero และ CI แจ้งเตือน
+        raise TerminusNoDataError(f"ไม่มีแถว terminus {len(empty_days)} วัน: {', '.join(empty_days)}")
     return results
 
 

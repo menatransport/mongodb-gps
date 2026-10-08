@@ -15,7 +15,7 @@ layer) ไม่ใช่ที่ ingest เพื่อให้ ``ingest_term
 
 import logging
 import time
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import requests
@@ -32,9 +32,51 @@ SOURCE = "terminus"
 # gps_vendor ที่ API คืนมาอาจมีตัวพิมพ์/ช่องว่างต่างกัน — เทียบแบบ trim + lower เสมอ
 _VENDOR_TERMINUS = "terminus"
 
+# ยืนยันจาก created_at ของข้อมูลจริง: แถวของวัน D ถูกเขียนที่ต้นทางราว 05:15–06:20 น. ไทย
+# ของวัน D+2 — ถ้าขอ "เมื่อวาน" ตอน 09:20 จะได้ 404 ทุกครั้ง (สาเหตุที่ distance_terminus
+# ว่างตั้งแต่ 2026-09-14 ทั้งที่ etl_log เป็น success) จึงต้องดึงย้อนหลัง 2 วันแทน
+LAG_DAYS = 2
+
+# body ของ 404 ที่หมายถึง "วันนั้นไม่มีแถว" — 404 อื่น (เช่น path ผิด {"detail": "Not Found"})
+# เป็น error จริง ห้ามกลืนเป็นผลลัพธ์ว่าง
+_NO_RECORDS_DETAIL = "no matching records found"
+
 
 class TerminusError(RuntimeError):
     """Raised when the TERMINUS web service fails after retries."""
+
+
+class TerminusNoDataError(TerminusError):
+    """ต้นทางยังไม่มีแถว terminus ของวันที่ขอ — ต้องเป็น error ไม่ใช่ success ที่ว่างเปล่า."""
+
+
+def default_day(today: date) -> date:
+    """วันล่าสุดที่ต้นทางปล่อยข้อมูลครบแล้ว ณ เวลารัน job (ดู ``LAG_DAYS``)."""
+    return today - timedelta(days=LAG_DAYS)
+
+
+def dedupe_rows(rows: list[dict]) -> list[dict]:
+    """รวมแถวซ้ำ (วันเดียวกัน + ทะเบียนเดียวกันหลัง normalize) ให้เหลือแถวที่ ``distance`` มากสุด.
+
+    ต้นทางส่งทะเบียนเดียวกันมา 2 แถวได้ — แถวหนึ่งมีระยะจริง อีกแถวเป็น 0 (เช่น สบ.71-8633
+    วันที่ 2026-10-06: 78.14 กับ 0.0) หรือทั้งชุดซ้ำทั้งวัน (2026-08-31) ``_upsert`` ใช้
+    "แถวท้ายชนะ" จึงอาจเขียน 0 ทับระยะจริงแบบเงียบๆ — เลือกค่ามากสุดแทนการรวม เพราะแถวซ้ำ
+    ทั้งชุดจะทำให้ระยะทางนับซ้ำ 2 เท่า
+    """
+    best: dict[tuple[str, str], dict] = {}
+    duplicates = 0
+    for row in rows:
+        key = (str(row.get("date") or "")[:10], normalize_plate(row.get("plate_number")) or "")
+        current = best.get(key)
+        if current is None:
+            best[key] = row
+            continue
+        duplicates += 1
+        if _to_number(row.get("distance")) > _to_number(current.get("distance")):
+            best[key] = row
+    if duplicates:
+        log.warning("TERMINUS: รวมแถวทะเบียนซ้ำ %s แถว (เก็บแถวที่ distance มากสุด)", duplicates)
+    return list(best.values())
 
 
 def _to_number(value: Any) -> float | int:
@@ -74,10 +116,13 @@ class TerminusClient:
                     **kwargs,
                 )
                 # ยืนยันจากการยิงจริง: /drivingdistance/filter ตอบ 404
-                # {"detail": "No matching records found"} เมื่อวันนั้นไม่มีข้อมูลเลย — ไม่ใช่
-                # error จริง (endpoint/token ยังใช้ได้ปกติ) จึงถือเป็นผลลัพธ์ว่างแทนที่จะ retry/raise
+                # {"detail": "No matching records found"} เมื่อวันนั้นไม่มีข้อมูลเลย — คืนผลลัพธ์
+                # ว่างให้ผู้เรียกตัดสินเอง (ingest จะ raise TerminusNoDataError) ส่วน 404 แบบอื่น
+                # (path ผิด/เปลี่ยน) เป็น error จริง ต้องไม่ถูกกลืนเป็น "ไม่มีข้อมูล"
                 if response.status_code == 404:
-                    return []
+                    if _NO_RECORDS_DETAIL in response.text.lower():
+                        return []
+                    raise TerminusError(f"{method} {path} -> 404: {response.text[:200]}")
                 response.raise_for_status()
                 return response.json()
             except (requests.RequestException, ValueError) as exc:
@@ -147,7 +192,14 @@ class TerminusClient:
             "limit": limit or 500,
         }
         payload = self._request("POST", "/drivingdistance/filter", json=body)
-        return self._extract_list(payload)
+        rows = self._extract_list(payload)
+        # ได้มาเต็ม limit พอดี = เกือบแน่ว่าโดนตัดทิ้ง — ให้พังดีกว่าเก็บข้อมูลไม่ครบแบบเงียบๆ
+        if len(rows) >= body["limit"]:
+            raise TerminusError(
+                f"/drivingdistance/filter คืนมา {len(rows)} แถว = limit {body['limit']} "
+                f"({start_at}..{end_at}) — ข้อมูลอาจถูกตัด ให้ลดช่วงวันที่หรือเพิ่ม limit"
+            )
+        return rows
 
     def get_daily_distance(self, day: date, plate_numbers: list[str]) -> list[dict]:
         """Driving-distance ของ 1 วัน กรองเฉพาะ ``gps_vendor == "terminus"`` แล้ว.
@@ -159,10 +211,10 @@ class TerminusClient:
         target = day.isoformat()
         limit = max(len(plate_numbers) * 2, 5000)
         rows = self.get_driving_distance(plate_numbers, start_at=target, end_at=target, limit=limit)
-        return [
+        return dedupe_rows([
             row for row in rows
             if str(row.get("gps_vendor") or "").strip().lower() == _VENDOR_TERMINUS
-        ]
+        ])
 
     def get_range_distance(
         self, start_day: date, end_day: date, plate_numbers: list[str]
@@ -184,10 +236,10 @@ class TerminusClient:
             end_at=end_day.isoformat(),
             limit=limit,
         )
-        return [
+        return dedupe_rows([
             row for row in rows
             if str(row.get("gps_vendor") or "").strip().lower() == _VENDOR_TERMINUS
-        ]
+        ])
 
 
 # --------------------------------------------------------------------- mapping

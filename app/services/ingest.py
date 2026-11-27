@@ -34,7 +34,7 @@ from app.services.besttech import (
 )
 from app.services.cartrack import CartrackClient, map_distance as map_cartrack_distance
 from app.services.dtc import DtcClient, map_summary_trip as map_dtc_log
-from app.services.hino import HinoClient, map_driving_log
+from app.services.hino import HinoClient, HinoError, map_driving_log
 from app.services.nostra import NostraClient, map_daily_distance as map_nostra_distance
 from app.services.songdee import SongdeeClient, map_distance, map_violation
 from app.services.terminus import (
@@ -382,6 +382,14 @@ def ingest_hino_day(
         vid_list = [v["id"] for v in vehicles if v.get("id") is not None]
         rows = api.get_driving_report(target, vid_list) if vid_list else []
         documents = [map_driving_log(row, target, lookup) for row in rows]
+        # ตั้งแต่ 2026-10-09 ต้นทางตอบ 200 แต่ทุกฟิลด์เป็น 0 ทุกคัน (ก่อนหน้านั้นไม่เคยมีวันไหน
+        # ที่ทั้ง fleet เป็น 0 เลย) — เขียนลงไปจะดูเหมือนรถจอดทั้งเดือน จึงให้ล้มเสียงดัง
+        # ไปอยู่ใน etl_log แทน แล้วค่อยกดดึงใหม่เมื่อต้นทางกลับมาปกติ
+        if len(documents) >= 5 and not any(d.get("distance_km") for d in documents):
+            raise HinoError(
+                f"ต้นทางคืนระยะทาง 0 ทุกคัน ({len(documents)} คัน) ของวันที่ "
+                f"{date_key(target)} — น่าจะเป็นปัญหาฝั่ง HINO CONNECT จึงไม่บันทึก"
+            )
 
         result = HinoIngestResult(
             date=date_key(target),

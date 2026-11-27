@@ -68,6 +68,9 @@ class Settings:
     # โควตา retry เฉพาะเคส error.TooManyRequests — แยกจาก BESTTECH_RETRIES เพราะต้นทางต้องใช้
     # เวลาราว 30-45 วินาทีกว่าจะรับคำขอถัดไป (ดู BesttechClient._post)
     BESTTECH_RATE_LIMIT_RETRIES: int = int(os.getenv("BESTTECH_RATE_LIMIT_RETRIES", "10"))
+    # เพดานเวลารวมต่อ 1 call (รวม retry ทุกรอบ) — ต้องจบก่อน timeout-minutes: 30 ของ CI
+    # ไม่อย่างนั้น runner ถูก kill กลางทางแล้วไม่เหลือร่องรอยใน etl_log (ต.ค. หายไป 17 วันแบบนี้)
+    BESTTECH_MAX_SECONDS: int = int(os.getenv("BESTTECH_MAX_SECONDS", "600"))
     COLLECTION_DRIVINGLOG_BESTTECH: str = os.getenv(
         "COLLECTION_DRIVINGLOG_BESTTECH", "drivinglog_besttech"
     )

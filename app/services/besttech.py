@@ -239,6 +239,7 @@ class BesttechClient:
         self.timeout = timeout or settings.BESTTECH_TIMEOUT
         self.retries = retries or settings.BESTTECH_RETRIES
         self.rate_limit_retries = rate_limit_retries or settings.BESTTECH_RATE_LIMIT_RETRIES
+        self.max_seconds = settings.BESTTECH_MAX_SECONDS
         self.session = requests.Session()
 
     # ------------------------------------------------------------------ http
@@ -254,8 +255,13 @@ class BesttechClient:
         last_error: Exception | None = None
         attempt = 0  # โควตาของ error เครือข่าย/พาร์สไม่ได้
         throttled = 0  # โควตาของ error.TooManyRequests
+        deadline = time.monotonic() + self.max_seconds
 
         while attempt < self.retries and throttled < self.rate_limit_retries:
+            if time.monotonic() > deadline:
+                raise BesttechError(
+                    f"{path} ไม่สำเร็จภายใน {self.max_seconds} วินาที — ต้นทางช้า/ไม่ว่าง"
+                ) from last_error
             try:
                 response = self.session.post(
                     f"{self.base_url}/{path}",
@@ -264,7 +270,8 @@ class BesttechClient:
                     # "application/json" เฉยๆ — ถ้าใส่ "; charset=utf-8" ต่อท้ายเองจะได้ HTTP 415
                     # (error_code: InvalidContentType) กลับมาแทน
                     headers={"Authorization": f"Bearer {self.api_key}"},
-                    timeout=self.timeout,
+                    # ไม่ให้ request เดียวกินเกินเวลาที่เหลือ
+                    timeout=max(10, min(self.timeout, deadline - time.monotonic())),
                 )
                 response.raise_for_status()
                 payload = response.json()

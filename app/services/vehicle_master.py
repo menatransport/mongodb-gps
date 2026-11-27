@@ -10,6 +10,7 @@ lookup ทีละคัน — เร็วกว่าและกิน conn
 import logging
 
 from app.mongodb import get_client
+from app.utils.plate import canonical_letter_plate
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +45,13 @@ class VehicleMasterLookup:
         for row in source.find({}, projection):
             plate = (row.get("plate") or "").strip()
             if plate:
-                self._by_plate[plate] = {f: _clean(row.get(f)) for f in MASTER_FIELDS}
+                fields = {f: _clean(row.get(f)) for f in MASTER_FIELDS}
+                self._by_plate[plate] = fields
+                # master เก็บทะเบียนตัวอักษรแบบเว้นวรรค ("กว 4506") แต่ GPS ผ่าน
+                # normalize_plate ได้ "กว-4506" — ลงทะเบียนรูปแบบนั้นไว้ด้วยให้จับคู่เจอ
+                letter = canonical_letter_plate(plate)
+                if letter:
+                    self._by_plate.setdefault(letter, fields)
 
         # ทะเบียนที่หาใน master ไม่เจอระหว่างการรันรอบนี้ — ใช้รายงานให้คนดูแลข้อมูลตามเก็บ
         self.unmatched_plates: set[str] = set()

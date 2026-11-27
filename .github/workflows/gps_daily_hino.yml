@@ -8,9 +8,11 @@ name: GPS Daily Ingest — HINO CONNECT
 #    ไม่กระทบ "09:00" ตามที่ตกลง เพราะ cron ของ GitHub เองก็อาจหน่วง 5-30 นาทีอยู่แล้ว
 #    ตัว job เองอ่านวันที่จาก Asia/Bangkok (ดู app/utils/dates.py) จึงได้ "เมื่อวาน" ถูกต้อง
 
+# ⛔ ปิด schedule ตั้งแต่ 2026-11-27 — ยกเลิกบริการ HINO CONNECT แล้ว (ต้นทางคืนค่า 0 ตั้งแต่
+#    2026-10-09 และ cert ของ api-center2 หมดอายุ 2026-11-16) ยังกดรันมือได้ถ้าต้องดึงย้อนหลัง
 on:
-  schedule:
-    - cron: "5 2 * * *"
+  # schedule:
+  #   - cron: "5 2 * * *"
   workflow_dispatch:
     inputs:
       date:

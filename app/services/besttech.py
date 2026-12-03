@@ -38,7 +38,7 @@ Auth (ไม่มีเอกสารยืนยันจากผู้ใ�
 import logging
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -243,7 +243,9 @@ class BesttechClient:
         self.session = requests.Session()
 
     # ------------------------------------------------------------------ http
-    def _post(self, path: str, body: dict) -> dict:
+    def _post(
+        self, path: str, body: dict, timeout: int | None = None, max_seconds: int | None = None
+    ) -> dict:
         """ยิง POST พร้อม retry — แยกโควตาของ "error เครือข่าย" กับ "โดน rate-limit" ออกจากกัน.
 
         ยืนยันจากการยิงจริง: ยิงถี่เกินไปจะได้ ``error.TooManyRequests`` ("คำขอซ้ำกำลังดำเนินการอยู่")
@@ -255,12 +257,14 @@ class BesttechClient:
         last_error: Exception | None = None
         attempt = 0  # โควตาของ error เครือข่าย/พาร์สไม่ได้
         throttled = 0  # โควตาของ error.TooManyRequests
-        deadline = time.monotonic() + self.max_seconds
+        budget = max_seconds or self.max_seconds
+        request_timeout = timeout or self.timeout
+        deadline = time.monotonic() + budget
 
         while attempt < self.retries and throttled < self.rate_limit_retries:
             if time.monotonic() > deadline:
                 raise BesttechError(
-                    f"{path} ไม่สำเร็จภายใน {self.max_seconds} วินาที — ต้นทางช้า/ไม่ว่าง"
+                    f"{path} ไม่สำเร็จภายใน {budget} วินาที — ต้นทางช้า/ไม่ว่าง"
                 ) from last_error
             try:
                 response = self.session.post(
@@ -271,7 +275,7 @@ class BesttechClient:
                     # (error_code: InvalidContentType) กลับมาแทน
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     # ไม่ให้ request เดียวกินเกินเวลาที่เหลือ
-                    timeout=max(10, min(self.timeout, deadline - time.monotonic())),
+                    timeout=max(10, min(request_timeout, deadline - time.monotonic())),
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -320,7 +324,10 @@ class BesttechClient:
     def get_vehicle_daily_raw(self, start_day: date, end_day: date) -> list[dict]:
         """POST /concrete_vehicle_daily — ดิบๆ (คันหนึ่งอาจได้หลายแถวซ้ำ/คาบเกี่ยวกันในวันเดียว)."""
         body = {"start_date": start_day.isoformat(), "end_date": end_day.isoformat()}
-        payload = self._post("concrete_vehicle_daily", body)
+        payload = self._post(
+            "concrete_vehicle_daily", body,
+            timeout=settings.BESTTECH_SLOW_TIMEOUT, max_seconds=settings.BESTTECH_SLOW_TIMEOUT,
+        )
         return payload.get("info") or []
 
     def get_vehicle_daily_report(self, day: date) -> tuple[list[dict], dict[str, str]]:
@@ -345,7 +352,10 @@ class BesttechClient:
             "start_time": start_time,
             "end_time": end_time,
         }
-        payload = self._post("concrete_do", body)
+        payload = self._post(
+            "concrete_do", body,
+            timeout=settings.BESTTECH_SLOW_TIMEOUT, max_seconds=settings.BESTTECH_SLOW_TIMEOUT,
+        )
         return payload.get("info") or []
 
     def get_do_report(
@@ -353,6 +363,126 @@ class BesttechClient:
     ) -> list[dict]:
         """ใบส่งคอนกรีตของวันเดียว."""
         return self.get_do_raw(day, day, start_time, end_time)
+
+
+    # ------------------------------------------------- BestTransport API (track/history)
+    def get_track(self) -> list[dict]:
+        """POST /track — รถทุกคันของ key พร้อมตำแหน่ง/เลขไมล์ล่าสุด (ตอบราว 3 วินาที).
+
+        ใช้เป็น "รายชื่อรถ" ก่อนยิง /history ทีละคัน — vehicle_no ที่ได้เป็นรูปแบบเดียวกับ
+        concrete_vehicle_daily ("ME093 (71-9469 สบ.)") และต้องส่งกลับไปตรงตัวเป๊ะ
+        """
+        payload = self._post("track", {})
+        return (payload.get("info") or {}).get("vehicles") or []
+
+    def get_history(self, vehicle_no: str, day: date) -> list[dict]:
+        """POST /history — จุด GPS ของรถ 1 คันใน 1 วัน (ต้นทางจำกัดไม่เกิน 24 ชม./request)."""
+        body = {
+            "vehicle_no": vehicle_no,
+            "start_time": f"{day.isoformat()} 00:00:00",
+            "end_time": f"{day.isoformat()} 23:59:59",
+        }
+        payload = self._post("history", body)
+        return (payload.get("info") or {}).get("points") or []
+
+    def get_history_all(self, start: datetime, end: datetime) -> list[dict]:
+        """POST /history_all — จุด GPS ของรถทุกคันในช่วงไม่เกิน 1 ชม. (ตอบราว 9 วินาที)."""
+        body = {
+            "start_time": start.strftime("%Y-%m-%d %H:%M:%S"),
+            "end_time": end.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        payload = self._post("history_all", body)
+        return (payload.get("info") or {}).get("vehicles") or []
+
+    def get_vehicle_daily_from_history(self, day: date) -> list[dict]:
+        """ระยะทางรายวันจากเลขไมล์ของ /history (ทีละคัน) — ใช้แทน concrete_vehicle_daily.
+
+        ยืนยันจากการยิงจริง 2026-12-02:
+        - concrete_vehicle_daily ใช้เวลาราว 340 วินาทีต่อวัน (เกิน timeout เดิม → request ค้างฝั่ง
+          ต้นทาง → ทุกคำขอถัดไปของ key โดน error.TooManyRequests ข้อมูลหายตั้งแต่ 2026-11-02)
+        - เลขไมล์สูงสุด−ต่ำสุดของวันจาก /history ตรงกับ distance ของ concrete_vehicle_daily ทุกคัน
+          ที่ตรวจ (2026-10-30)
+        - /history_all (ทุกคันทีละ 1 ชม.) ถูกล็อกทั้ง endpoint ด้วย error.TooManyRequests นานกว่า
+          35 นาทีหลังยิงไม่กี่ครั้ง จึงไม่ใช้
+        - /history ทีละคันผ่านทุกครั้งเมื่อเว้น 10 วินาที (เว้น 0.3–5 วินาทีโดน rate-limit) →
+          ~140 คัน x ~11 วินาที ≈ 25 นาทีต่อวัน
+
+        คืนแถวรูปแบบเดียวกับ concrete_vehicle_daily เพื่อให้ ``pick_vehicle_daily`` /
+        ``map_vehicle_daily`` ใช้ต่อได้โดยไม่ต้องแก้
+        """
+        rows: list[dict] = []
+        vehicles = [v.get("vehicle_no") for v in self.get_track() if v.get("vehicle_no")]
+        for index, vehicle_no in enumerate(vehicles):
+            if index:
+                time.sleep(settings.BESTTECH_HISTORY_PAUSE)
+            summary = summarize_points(self.get_history(vehicle_no, day))
+            if summary is not None:
+                rows.append({"vehicle_no": vehicle_no, "date": day.isoformat(), **summary})
+        return rows
+
+
+# รถโม่วิ่งไม่ถึงค่านี้ระหว่าง 2 จุดที่ติดกัน — เลขไมล์ที่กระโดดเร็วกว่านี้คือกล่องรีเซ็ต/ค่าเสีย
+_MAX_POINT_SPEED_KMH = 150
+# ช่องว่างระหว่างจุดที่ยาวกว่านี้ (สัญญาณหาย) ไม่นับเป็นเวลาเครื่องติด
+_MAX_POINT_GAP_MINUTES = 10
+
+
+def _hhmm(minutes: float) -> str:
+    minutes = int(round(minutes))
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def summarize_points(points: list[dict]) -> dict | None:
+    """จุด GPS 1 วันของรถ 1 คัน -> สรุปแบบ concrete_vehicle_daily (distance/mileage/เวลา).
+
+    ระยะทาง = ผลรวมเลขไมล์ที่เพิ่มขึ้นระหว่างจุดที่ติดกัน (เท่ากับ สูงสุด−ต่ำสุด เมื่อเลขไมล์ปกติ)
+    โดยข้ามช่วงที่เลขไมล์ถอยหลังหรือกระโดดเร็วเกิน ``_MAX_POINT_SPEED_KMH`` — กันกล่องรีเซ็ต
+    เลขไมล์เป็น 0 แล้วได้ระยะทางหลักแสนแบบที่เคยเจอใน concrete_vehicle_daily
+    """
+    readings = []
+    for point in points:
+        when = _to_datetime(point.get("gps_time"))
+        odometer = _to_number(point.get("odometer"))
+        if when is None or odometer <= 0 or point.get("valid") == 0:
+            continue
+        readings.append((when, float(odometer), point))
+    if not readings:
+        return None
+    readings.sort(key=lambda r: r[0])
+
+    distance = 0.0
+    # เทียบกับ "ค่าล่าสุดที่เชื่อถือได้" ไม่ใช่จุดก่อนหน้า — จุดเสียจุดเดียว (เลขไมล์พุ่ง/ตกแล้วกลับ)
+    # จะถูกข้ามไปโดยไม่ทำให้ระยะทางช่วงหลังจากนั้นหายไปด้วย
+    base_time, base_odometer = readings[0][0], readings[0][1]
+    for when, odometer, _ in readings[1:]:
+        delta = odometer - base_odometer
+        hours = (when - base_time).total_seconds() / 3600
+        if delta < 0 or hours <= 0 or delta / hours > _MAX_POINT_SPEED_KMH:
+            continue
+        distance += delta
+        base_time, base_odometer = when, odometer
+
+    run_minutes = idle_minutes = 0.0
+    for (t0, _, p0), (t1, _, _) in zip(readings, readings[1:]):
+        minutes = (t1 - t0).total_seconds() / 60
+        if 0 < minutes <= _MAX_POINT_GAP_MINUTES and str(p0.get("engine") or "").upper() == "ON":
+            if _to_number(p0.get("speed")) > 0:
+                run_minutes += minutes
+            else:
+                idle_minutes += minutes
+
+    moving = [r for r in readings if _to_number(r[2].get("speed")) > 0]
+    return {
+        "distance": round(distance, 2),
+        "start_mileage": readings[0][1],
+        "end_mileage": base_odometer,
+        "begin_time": (moving[0][0] if moving else readings[0][0]).strftime("%Y-%m-%d %H:%M:%S"),
+        "end_time": (moving[-1][0] if moving else readings[-1][0]).strftime("%Y-%m-%d %H:%M:%S"),
+        "on_duration": _hhmm(run_minutes + idle_minutes),
+        "on_idle": _hhmm(idle_minutes),
+        "on_run": _hhmm(run_minutes),
+        "driver_code": readings[-1][2].get("driver_code") or None,
+    }
 
 
 # --------------------------------------------------------------------- mapping

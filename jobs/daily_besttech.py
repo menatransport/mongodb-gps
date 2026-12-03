@@ -8,7 +8,7 @@ Run standalone:
     python -m jobs.daily_besttech --dry-run        # fetch + map, write nothing
 
 Ingests both BESTTECH endpoints into their own collections in one run:
-    concrete_vehicle_daily -> drivinglog_besttech (1 doc / vehicle / day)
+    concrete_vehicle_daily -> drivinglog_besttech (1 doc / vehicle / day; fallback /history odometer)
     concrete_do            -> do_besttech (1 doc / delivery-order ticket)
 
 Exits non-zero on failure so the scheduler can flag a bad run.
@@ -23,7 +23,12 @@ import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent))
 
 from app.config import settings  # noqa: E402
-from app.services.besttech import BesttechClient, map_concrete_do, map_vehicle_daily  # noqa: E402
+from app.services.besttech import (  # noqa: E402
+    BesttechClient,
+    map_concrete_do,
+    map_vehicle_daily,
+    pick_vehicle_daily,
+)
 from app.services.ingest import (  # noqa: E402
     ingest_besttech_day,
     ingest_besttech_range,
@@ -39,7 +44,7 @@ def _dry_run(day) -> dict:
     api = BesttechClient()
     master = VehicleMasterLookup()
 
-    vehicle_rows, plate_by_code = api.get_vehicle_daily_report(day)
+    vehicle_rows, plate_by_code = pick_vehicle_daily(api.get_vehicle_daily_from_history(day))
     drivinglog_documents = [map_vehicle_daily(row, day, master) for row in vehicle_rows]
 
     do_rows = api.get_do_report(day)

@@ -71,6 +71,13 @@ class Settings:
     # เพดานเวลารวมต่อ 1 call (รวม retry ทุกรอบ) — ต้องจบก่อน timeout-minutes: 30 ของ CI
     # ไม่อย่างนั้น runner ถูก kill กลางทางแล้วไม่เหลือร่องรอยใน etl_log (ต.ค. หายไป 17 วันแบบนี้)
     BESTTECH_MAX_SECONDS: int = int(os.getenv("BESTTECH_MAX_SECONDS", "600"))
+    # concrete_vehicle_daily / concrete_do ใช้เวลาราว 340 วินาทีต่อวัน (ยืนยัน 2026-12-02) — ถ้าตัด
+    # ก่อนต้นทางตอบ request จะค้างอยู่ฝั่งนั้นและล็อก key ทั้งหมดด้วย error.TooManyRequests
+    BESTTECH_SLOW_TIMEOUT: int = int(os.getenv("BESTTECH_SLOW_TIMEOUT", "900"))
+    # หน่วงระหว่าง /history แต่ละคัน (วินาที) — เว้น 10 วินาทีผ่านทุกครั้ง, 5 วินาทีเริ่มโดน TooManyRequests
+    BESTTECH_HISTORY_PAUSE: float = float(os.getenv("BESTTECH_HISTORY_PAUSE", "10"))
+    # 0 = ข้าม concrete_do (เช่นตอน backfill ระยะทางอย่างเดียว — endpoint นี้ใช้หลายนาทีต่อวัน)
+    BESTTECH_FETCH_DO: bool = os.getenv("BESTTECH_FETCH_DO", "1") != "0"
     COLLECTION_DRIVINGLOG_BESTTECH: str = os.getenv(
         "COLLECTION_DRIVINGLOG_BESTTECH", "drivinglog_besttech"
     )

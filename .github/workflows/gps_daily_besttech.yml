@@ -34,7 +34,8 @@ concurrency:
 jobs:
   ingest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # concrete_vehicle_daily + concrete_do ราว 6 นาทีต่อตัว; ถ้า fallback ไป /history ทีละคัน ≈ 25 นาที
+    timeout-minutes: 60
 
     env:
       MONGO_URI: ${{ secrets.MONGO_URI }}

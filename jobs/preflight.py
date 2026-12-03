@@ -156,18 +156,19 @@ def check_terminus() -> bool:
 
 def check_besttech() -> bool:
     from app.services.besttech import BesttechClient
-    from app.utils.dates import yesterday_local
 
+    # /track ตอบในไม่กี่วินาที — ห้ามใช้ concrete_vehicle_daily ที่นี่ (ช้าหลายนาที ถ้าตัดก่อนตอบ
+    # request จะค้างฝั่งต้นทางและล็อก key จน ingest ที่ตามมาโดน error.TooManyRequests ทั้งหมด)
     try:
-        rows = BesttechClient().get_vehicle_daily_raw(yesterday_local(), yesterday_local())
+        rows = BesttechClient().get_track()
     except Exception as exc:
         FAILED.append(
-            f"เรียก BESTTECH concrete_vehicle_daily ไม่ได้: {type(exc).__name__}: {exc}\n"
+            f"เรียก BESTTECH /track ไม่ได้: {type(exc).__name__}: {exc}\n"
             "   → ตรวจ BESTTECH_API"
         )
-        print("[3/3] besttech api FAIL — concrete_vehicle_daily ไม่ได้")
+        print("[3/3] besttech api FAIL — /track ไม่ได้")
         return False
-    print(f"[3/3] besttech api OK   ({len(rows)} engine-cycle row(s) เมื่อวาน)")
+    print(f"[3/3] besttech api OK   ({len(rows)} vehicle(s) จาก /track)")
     return True
 
 

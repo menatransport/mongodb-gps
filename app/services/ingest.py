@@ -12,6 +12,7 @@ from datetime import date
 from pymongo import UpdateOne
 from pymongo.collection import Collection
 
+from app.config import settings
 from app.mongodb import (
     distance_cartrack_collection,
     distance_collection,
@@ -28,6 +29,7 @@ from app.mongodb import (
 )
 from app.services.besttech import (
     BesttechClient,
+    BesttechError,
     map_concrete_do,
     map_vehicle_daily,
     pick_vehicle_daily,
@@ -696,6 +698,8 @@ class BesttechIngestResult:
     vehicles_in_master: int = 0
     # ทะเบียนที่มีข้อมูล GPS แต่ยังไม่มีใน vehicle_master — branch/brand/fleet/plant จะเป็น null
     plates_without_master: list[str] = field(default_factory=list)
+    # concrete_do ล้ม (ต้นทางช้า/ล็อก) — ระยะทางยังเขียนได้ตามปกติ แต่ DO ของวันนี้ยังขาด
+    do_error: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -711,6 +715,7 @@ def _store_besttech_day(
     do_rows: list[dict],
     lookup: VehicleMasterLookup,
     started_at,
+    do_error: str | None = None,
 ) -> BesttechIngestResult:
     """แปลง raw rows ของ 1 วัน -> เขียนลง 2 collection + บันทึก etl_log.
 
@@ -731,6 +736,7 @@ def _store_besttech_day(
             do=_upsert_do(do_besttech_collection(), do_documents),
             vehicles_in_master=len(lookup),
             plates_without_master=sorted(lookup.unmatched_plates),
+            do_error=do_error,
         )
     except Exception as exc:
         _log_etl_run("besttech", day, "error", started_at, error=exc)
@@ -771,12 +777,42 @@ def ingest_besttech_day(
     log.info("Ingesting BESTTECH concrete GPS for %s", date_key(target))
 
     try:
-        vehicle_rows = api.get_vehicle_daily_raw(target, target)
-        do_rows = api.get_do_raw(target, target)
+        vehicle_rows = _fetch_besttech_vehicle_daily(api, target)
     except Exception as exc:
         _log_etl_run("besttech", target, "error", started_at, error=exc)
         raise
-    return _store_besttech_day(target, vehicle_rows, do_rows, lookup, started_at)
+    if not vehicle_rows:
+        exc = BesttechError(f"/history ไม่มีจุด GPS ของรถคันไหนเลยในวันที่ {date_key(target)}")
+        _log_etl_run("besttech", target, "error", started_at, error=exc)
+        raise exc
+    do_rows, do_error = _fetch_besttech_do(api, target, target)
+    return _store_besttech_day(target, vehicle_rows, do_rows, lookup, started_at, do_error)
+
+
+def _fetch_besttech_vehicle_daily(api: BesttechClient, day: date) -> list[dict]:
+    """ระยะทางรายวัน: concrete_vehicle_daily ก่อน (ครั้งเดียวได้ทุกคัน ~6 นาที, timeout ยาว) —
+    ถ้าล้มหรือว่าง ค่อยคำนวณจากเลขไมล์ของ /history ทีละคัน (~25 นาที แต่คนละ endpoint จึงไม่
+    ติดล็อกของ concrete_vehicle_daily)."""
+    try:
+        rows = api.get_vehicle_daily_raw(day, day)
+        if rows:
+            return rows
+        log.warning("BESTTECH concrete_vehicle_daily %s ว่าง — ใช้ /history แทน", day)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("BESTTECH concrete_vehicle_daily %s ล้ม (%s) — ใช้ /history แทน", day, exc)
+    return api.get_vehicle_daily_from_history(day)
+
+
+def _fetch_besttech_do(api: BesttechClient, first: date, last: date) -> tuple[list[dict], str | None]:
+    """concrete_do ยิงหลังสุดเสมอและไม่ทำให้ทั้ง job ล้ม — endpoint นี้ช้า (หลายนาที) และถ้าค้าง
+    จะล็อก key ทั้งหมด ระยะทางที่ได้จาก /history แล้วจึงต้องไม่หายไปเพราะ DO."""
+    if not settings.BESTTECH_FETCH_DO:
+        return [], "skipped (BESTTECH_FETCH_DO=0)"
+    try:
+        return api.get_do_raw(first, last), None
+    except Exception as exc:  # noqa: BLE001 — บันทึกลง result แทนการล้มทั้ง job
+        log.warning("BESTTECH concrete_do %s..%s ล้ม (ระยะทางยังเขียนตามปกติ): %s", first, last, exc)
+        return [], f"{type(exc).__name__}: {exc}"
 
 
 def _group_by_day(rows: list[dict], field_name: str) -> dict[str, list[dict]]:
@@ -822,8 +858,15 @@ def ingest_besttech_range(
         chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), last)
         log.info("Ingesting BESTTECH concrete GPS for %s..%s", chunk_start, chunk_end)
 
-        vehicle_by_day = _group_by_day(api.get_vehicle_daily_raw(chunk_start, chunk_end), "date")
-        do_by_day = _group_by_day(api.get_do_raw(chunk_start, chunk_end), "doc_date")
+        # ระยะทาง: ทีละวัน (ดู _fetch_besttech_vehicle_daily) — DO: concrete_do ทีละก้อน 7 วัน (ช้า ยิงหลังสุด)
+        vehicle_by_day = {
+            date_key(chunk_start + timedelta(days=i)): _fetch_besttech_vehicle_daily(
+                api, chunk_start + timedelta(days=i)
+            )
+            for i in range((chunk_end - chunk_start).days + 1)
+        }
+        do_rows, do_error = _fetch_besttech_do(api, chunk_start, chunk_end)
+        do_by_day = _group_by_day(do_rows, "doc_date")
 
         current = chunk_start
         while current <= chunk_end:
@@ -835,6 +878,7 @@ def ingest_besttech_range(
                     do_by_day.get(key, []),
                     lookup,
                     now_utc(),
+                    do_error,
                 )
             )
             current += timedelta(days=1)
